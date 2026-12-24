@@ -17,127 +17,10 @@
 //! `goto_definition_sobre_chamada_salta_para_a_funcao` cobrem os dois
 //! critérios de aceite da T49.
 
-use std::io::{BufReader, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+mod comum;
 
+use comum::LspClient;
 use serde_json::{Value, json};
-
-struct LspClient {
-    child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
-    next_id: i64,
-}
-
-impl LspClient {
-    fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_titan-lsp"))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("falha ao iniciar o processo titan-lsp");
-
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-
-        LspClient {
-            child,
-            stdin: Some(stdin),
-            stdout,
-            next_id: 1,
-        }
-    }
-
-    fn write_message(&mut self, body: &Value) {
-        let payload = serde_json::to_string(body).unwrap();
-        let stdin = self.stdin.as_mut().expect("stdin já foi fechado");
-        write!(
-            stdin,
-            "Content-Length: {}\r\n\r\n{}",
-            payload.len(),
-            payload
-        )
-        .unwrap();
-        stdin.flush().unwrap();
-    }
-
-    /// Lê uma mensagem `Content-Length`-delimitada de stdout — request ou
-    /// notification, o framing é o mesmo.
-    fn read_message(&mut self) -> Value {
-        let mut content_length: Option<usize> = None;
-        loop {
-            let mut line = String::new();
-            let mut byte = [0u8; 1];
-            loop {
-                self.stdout.read_exact(&mut byte).unwrap();
-                line.push(byte[0] as char);
-                if line.ends_with("\r\n") {
-                    break;
-                }
-            }
-            let trimmed = line.trim_end();
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some(value) = trimmed.strip_prefix("Content-Length: ") {
-                content_length = Some(value.parse().unwrap());
-            }
-        }
-
-        let len = content_length.expect("cabeçalho Content-Length ausente");
-        let mut buf = vec![0u8; len];
-        self.stdout.read_exact(&mut buf).unwrap();
-        serde_json::from_slice(&buf).unwrap()
-    }
-
-    fn request(&mut self, method: &str, params: Value) -> Value {
-        let id = self.next_id;
-        self.next_id += 1;
-        self.write_message(&json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        }));
-        loop {
-            let msg = self.read_message();
-            if msg.get("id") == Some(&json!(id)) {
-                return msg;
-            }
-            // notification (ex.: window/logMessage) recebida antes da
-            // resposta — ignora e continua esperando.
-        }
-    }
-
-    fn notify(&mut self, method: &str, params: Value) {
-        self.write_message(&json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        }));
-    }
-
-    /// Espera especificamente por uma notificação `textDocument/publishDiagnostics`,
-    /// ignorando outras notificações (ex.: `window/logMessage`) no meio do caminho.
-    fn wait_for_publish_diagnostics(&mut self) -> Value {
-        loop {
-            let msg = self.read_message();
-            if msg.get("method") == Some(&json!("textDocument/publishDiagnostics")) {
-                return msg;
-            }
-        }
-    }
-
-    fn shutdown_and_exit(&mut self) {
-        self.request("shutdown", Value::Null);
-        self.notify("exit", Value::Null);
-        // `tower-lsp` só encerra o loop de leitura ao ver EOF em stdin —
-        // sem fechar aqui, `child.wait()` trava esperando o processo sair.
-        self.stdin.take();
-        self.child.wait().unwrap();
-    }
-}
 
 #[test]
 fn did_open_com_erro_de_tipo_publica_diagnostico_com_posicao_correta() {
@@ -686,3 +569,64 @@ fn foreign_function_com_tipo_composto_na_fronteira_gera_diagnostico() {
 
     client.shutdown_and_exit();
 }
+
+/// T115: completar `c.` com `c` de um record lista os métodos dele, e
+/// completar `Conta.` (o nome do record) lista as funções associadas.
+#[test]
+fn completar_record_lista_metodos_e_funcoes_associadas() {
+    let mut client = LspClient::start();
+    client.request(
+        "initialize",
+        json!({"processId": null, "rootUri": null, "capabilities": {}}),
+    );
+    client.notify("initialized", json!({}));
+
+    let fonte = |membro: &str| {
+        format!(
+            "record Conta\n    saldo: integer\nend\n\
+             function Conta.nova(): Conta\n    return {{saldo = 0}}\nend\n\
+             function Conta:depositar(v: integer)\n    self.saldo = self.saldo + v\nend\n\
+             function main(args: {{string}}): integer\n\
+             \x20   local c = Conta.nova()\n\
+             \x20   {membro}\n\
+             \x20   return 0\n\
+             end"
+        )
+    };
+    let uri = "file:///teste_completar_record.titan";
+    let source = fonte("c.");
+    let linha = source.lines().position(|l| l.trim() == "c.").expect("linha do c.");
+    client.notify(
+        "textDocument/didOpen",
+        json!({
+            "textDocument": {"uri": uri, "languageId": "titan", "version": 1, "text": source}
+        }),
+    );
+    client.wait_for_publish_diagnostics();
+    let response = client.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": {"line": linha, "character": 6}}),
+    );
+    let labels = completion_labels(&response);
+    assert!(labels.contains(&"depositar".to_string()), "{labels:?}");
+    assert!(!labels.contains(&"nova".to_string()), "{labels:?}");
+
+    client.notify(
+        "textDocument/didChange",
+        json!({
+            "textDocument": {"uri": uri, "version": 2},
+            "contentChanges": [{"text": fonte("Conta.")}],
+        }),
+    );
+    client.wait_for_publish_diagnostics();
+    let response = client.request(
+        "textDocument/completion",
+        json!({"textDocument": {"uri": uri}, "position": {"line": linha, "character": 10}}),
+    );
+    let labels = completion_labels(&response);
+    assert!(labels.contains(&"nova".to_string()), "{labels:?}");
+    assert!(!labels.contains(&"depositar".to_string()), "{labels:?}");
+
+    client.shutdown_and_exit();
+}
+

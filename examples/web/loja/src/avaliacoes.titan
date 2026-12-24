@@ -1,0 +1,63 @@
+-- As avaliações dos produtos (T168): o modelo no banco, o record do
+-- formulário e as contas que a tela do detalhe faz no servidor e no
+-- navegador.
+modelo Avaliacao
+    produto: integer     minimo 1, indice
+    nome: string         tamanho 1..40
+    nota: integer        minimo 1, maximo 5
+    comentario: string   tamanho 0..500
+end
+
+-- O que o formulário manda (o produto vem do caminho). As regras valem nos
+-- dois lados: o `formulario.js` mostra o erro sem ir ao servidor, e o
+-- servidor confere de novo, com ou sem JavaScript.
+record NovaAvaliacao
+    nome: string         tamanho 1..40
+    nota: integer        minimo 1, maximo 5
+    comentario: string   tamanho 0..500
+end
+
+-- Dentro de `onde`, `produto` e `nome` são as colunas: os parâmetros têm
+-- outros nomes.
+function do_produto(p: integer): {Avaliacao}
+    return Avaliacao.onde(produto == p).ordenar(id).todos()
+end
+
+function ja_avaliou(p: integer, quem: string): boolean
+    return Avaliacao.onde(produto == p and nome == quem).existe()
+end
+
+function cria(p: integer, a: NovaAvaliacao)
+    Avaliacao.criar({produto = p, nome = a.nome, nota = a.nota, comentario = a.comentario})
+end
+
+-- "Nota 4,5 de 5 (2 avaliações)", com uma casa, sem `float`: a mesma
+-- conta no servidor e no navegador.
+function resumo(lista: {Avaliacao}): string
+    if #lista == 0 then
+        return "Ainda sem avaliações."
+    end
+    local soma = 0
+    for i: integer = 1, #lista do
+        soma = soma + lista[i].nota
+    end
+    local decimos = (soma * 10 + #lista // 2) // #lista
+    local quantas = "1 avaliação"
+    if #lista > 1 then
+        quantas = #lista .. " avaliações"
+    end
+    return "Nota " .. (decimos // 10) .. "," .. (decimos % 10) .. " de 5 (" .. quantas .. ")"
+end
+
+-- "★★★★☆"
+function estrelas(nota: integer): string
+    local s = ""
+    for i: integer = 1, 5 do
+        if i <= nota then
+            s = s .. "★"
+        else
+            s = s .. "☆"
+        end
+    end
+    return s
+end

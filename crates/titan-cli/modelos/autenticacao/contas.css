@@ -1,0 +1,11 @@
+.conta { max-width: 26rem; margin: 3rem auto; font-family: system-ui, sans-serif; }
+.conta form { display: grid; gap: 0.4rem; margin: 1rem 0; }
+.conta label { font-weight: 600; margin-top: 0.4rem; }
+.conta .marca { font-weight: normal; display: flex; gap: 0.4rem; align-items: center; }
+.conta input { padding: 0.5rem; font: inherit; border: 1px solid #8a8a8a; border-radius: 0.3rem; }
+.conta input[aria-invalid="true"] { border-color: #b3261e; }
+.conta button { padding: 0.6rem; font: inherit; cursor: pointer; }
+.conta meter { width: 100%; }
+.conta .ver { justify-self: start; padding: 0.2rem 0.6rem; font-size: 0.875rem; }
+.conta .ver[aria-pressed="true"] { outline: 2px solid; }
+.conta .aviso { padding: 0.6rem; background: #eef6ee; border-radius: 0.3rem; }

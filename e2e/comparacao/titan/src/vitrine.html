@@ -1,0 +1,7 @@
+<Moldura titulo={categoria}>
+  <h1>{categoria}</h1>
+  <table>
+    {#para p em produtos}<tr><td><a href={"/produtos/" .. p.id}>{p.nome}</a></td><td>R$ {p.preco}</td><td>{#se p.estoque == 0}esgotado{:senao}{p.estoque} em estoque{/se}</td></tr>
+    {/para}
+  </table>
+</Moldura>

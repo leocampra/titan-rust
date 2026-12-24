@@ -1,0 +1,62 @@
+-- O módulo principal: as rotas. Um programa com `rotas` não declara `main`: o
+-- servidor gerado é o ponto de entrada.
+--
+-- Finanças pessoais: os ganhos, os gastos com os recibos, e um painel que mostra
+-- onde a pessoa mais gasta e com que frequência. Os gastos vão sozinhos para uma
+-- categoria (veja `gastos.adivinha`).
+import web
+import contas
+import categorias
+import ganhos
+import gastos
+import paginas
+import painel
+
+rotas web
+    erro -> paginas.erro
+    get "/" -> inicio
+    -- O painel é a única tela: troca de mês sem recarregar a página.
+    get "/painel" -> painel.mostra como tela
+    recurso "/gastos" -> gastos
+    get "/gastos/{id}/recibo" -> gastos.recibo
+    get "/planilha/gastos.csv" -> gastos.planilha
+    recurso "/ganhos" -> ganhos
+    recurso "/categorias" -> categorias
+    post "/categorias/sugeridas" -> categorias.sugere
+end
+
+-- As contas (titan gerar autenticacao): quem não entrou e abre uma rota que
+-- recebe o `contas.Usuario` vai para /entrar, e volta depois.
+rotas web
+    usuario -> contas.atual
+    get "/entrar" -> contas.entrar
+    post "/entrar" -> contas.entra
+    get "/cadastrar" -> contas.cadastrar
+    post "/cadastrar" -> contas.cadastra
+    post "/sair" -> contas.sai
+    get "/conta" -> contas.conta
+    post "/conta/senha" -> contas.troca_senha
+    post "/conta/sair-de-todos" -> contas.sai_de_todos
+    post "/conta/confirmacao" -> contas.reenvia
+    get "/esqueci" -> contas.esqueci
+    post "/esqueci" -> contas.pede_senha
+    get "/redefinir" -> contas.redefinir
+    post "/redefinir" -> contas.redefine
+    get "/confirmar" -> contas.confirmar
+    post "/confirmar" -> contas.confirma
+end
+
+-- Os e-mails das contas, pela fila.
+tarefas
+    contas_confirmacao -> contas.envia_confirmacao
+    contas_redefinicao -> contas.envia_redefinicao
+    contas_senha_trocada -> contas.avisa_senha_trocada
+end
+
+-- Quem já entrou vai direto ao painel.
+function inicio(u: contas.Usuario?): web.Resposta
+    if u ~= nil then
+        return web.redireciona(rota("painel.mostra"))
+    end
+    return web.redireciona(rota("contas.entrar"))
+end

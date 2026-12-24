@@ -1,0 +1,16 @@
+[package]
+name = "titan-cli"
+description = "A CLI `titan` do Titan Web: novo, construir, rotas, servir e migracao."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "titan"
+path = "src/main.rs"
+
+[dependencies]
+# O compilador como biblioteca (ADR 0018), sem passar pelo binário `titanc`.
+titanc = { path = "../titanc" }
+titan-esquema = { path = "../titan-esquema" }

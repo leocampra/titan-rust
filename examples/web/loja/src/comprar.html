@@ -1,0 +1,14 @@
+<div class="comprar" data-produto={produto}>
+  {#se quantidade == 0}
+    <button class="principal" onclick={adiciona}>Adicionar ao carrinho</button>
+  {:senao}
+    <button onclick={remove} aria-label="Remover um">−</button>
+    <span class="quantidade">{quantidade} no carrinho</span>
+    <button onclick={adiciona} aria-label="Adicionar mais um">+</button>
+    <label class="presente"><input type="checkbox" onchange={embrulha} checked={presente}> Embrulhar para presente</label>
+    {#se presente}
+      <label class="bilhete">Bilhete <input type="text" maxlength="60" oninput={escreve} value={bilhete}></label>
+      {#se #bilhete > 0}<p class="previa">“{bilhete}”</p>{/se}
+    {/se}
+  {/se}
+</div>

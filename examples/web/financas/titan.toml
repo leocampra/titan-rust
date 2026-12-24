@@ -1,0 +1,14 @@
+[pacote]
+nome = "financas"
+principal = "src/app.titan"
+
+[modulos]
+contas = "src/contas.titan"
+categorias = "src/categorias.titan"
+ganhos = "src/ganhos.titan"
+gastos = "src/gastos.titan"
+paginas = "src/paginas.titan"
+painel = "src/painel.titan"
+
+[web]
+bancos = ["sqlite", "postgres", "mysql"]

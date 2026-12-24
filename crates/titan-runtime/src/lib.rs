@@ -37,13 +37,35 @@ pub fn concat(a: &str, b: &str) -> String {
 
 /// Aborta a execução com uma mensagem em português, sem `panic!` cru.
 ///
-/// Nunca retorna: imprime em `stderr` e encerra o processo com código 1. É a
-/// única forma de erro fatal em tempo de execução do Titan — nunca
-/// `thread 'main' panicked`, nunca backtrace.
-fn abortar(msg: &str) -> ! {
+/// Nunca retorna. Num programa comum, imprime em `stderr` e encerra o
+/// processo com código 1: é a única forma de erro fatal em tempo de execução
+/// do Titan — nunca `thread 'main' panicked`, nunca backtrace.
+///
+/// **No servidor (F2, T127)** um erro de uma requisição não pode derrubar as
+/// outras. Depois de [`ativar_modo_servidor`], o erro sobe como um `panic`
+/// com carga [`ErroDeExecucao`], que o handler do `titan-web` apanha: a
+/// requisição responde 500, o estado volta ao de antes dela, e o servidor
+/// segue. As capabilities (`titan-texto`, `titan-io`, `titan-json`,
+/// `titan-data`) abortam por aqui também.
+pub fn abortar(msg: &str) -> ! {
+    if MODO_SERVIDOR.load(std::sync::atomic::Ordering::Relaxed) {
+        std::panic::panic_any(ErroDeExecucao(msg.to_string()));
+    }
     eprintln!("{msg}");
     std::process::exit(1);
 }
+
+static MODO_SERVIDOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Liga o modo servidor de [`abortar`] para o resto do processo.
+pub fn ativar_modo_servidor() {
+    MODO_SERVIDOR.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A carga do `panic` de [`abortar`] no modo servidor: a mensagem que o
+/// programa comum imprimiria.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ErroDeExecucao(pub String);
 
 /// Divisão inteira com piso — o `//` do Titan (PRD.md, T61).
 ///
@@ -92,6 +114,32 @@ pub fn idiv_checked(a: i64, b: i64) -> Result<i64, String> {
     } else {
         Ok(q)
     }
+}
+
+/// `a % b` com dois `integer`: o resto truncado (com o sinal de `a`), o mesmo
+/// do `%` do Rust — o mapeamento que o PRD fixou na T14 —, mas sem o
+/// `panic!` dele. Resto por zero aborta em português, e `i64::MIN % -1`, que
+/// transborda no Rust, dá 0. Achado pelo oráculo Rust × JS da T124: antes o
+/// `%` saía cru, e `1 % 0` derrubava o programa com uma mensagem em inglês.
+///
+/// ```
+/// assert_eq!(titan_runtime::imod(7, 2), 1);
+/// assert_eq!(titan_runtime::imod(-7, 2), -1);
+/// ```
+pub fn imod(a: i64, b: i64) -> i64 {
+    match imod_checked(a, b) {
+        Ok(r) => r,
+        Err(msg) => abortar(&msg),
+    }
+}
+
+/// `a % b` devolvendo o erro em português em vez de abortar — base testável
+/// de [`imod`].
+pub fn imod_checked(a: i64, b: i64) -> Result<i64, String> {
+    if b == 0 {
+        return Err("resto de divisão inteira por zero".to_string());
+    }
+    Ok(a.wrapping_rem(b))
 }
 
 /// `a << b` com a semântica do Titan (PRD.md, T61).
@@ -226,6 +274,11 @@ pub fn array_set<T>(v: &mut Vec<T>, indice: i64, valor: T) {
 /// Tamanho do array — implementa o operador `#` do Titan sobre arrays.
 pub fn array_len<T>(v: &[T]) -> i64 {
     v.len() as i64
+}
+
+/// `#m` sobre um map (T118): o número de entradas.
+pub fn map_len<K, V>(m: &std::collections::HashMap<K, V>) -> i64 {
+    m.len() as i64
 }
 
 /// Tamanho da string em bytes — implementa o operador `#` do Titan sobre
@@ -542,10 +595,408 @@ pub unsafe fn ffi_string(p: *const std::os::raw::c_char) -> String {
         .into_owned()
 }
 
+// ---- T116: efeitos `falivel` e `assincrono` ------------------------------
+
+/// Um erro de infraestrutura (T116): arquivo que não abre, conexão que cai,
+/// tempo negativo. É o `E` de todo `Result` que o código gerado devolve
+/// quando a função tem o efeito `falivel`, e o programa Titan nunca o vê:
+/// o `?` o leva até o `main` ([`encerrar`]) ou, na F2, até a rota.
+///
+/// A mensagem é sempre em português e já diz o que aconteceu — ela vai
+/// direto para o usuário.
+///
+/// `campos` (T151) não é vazio quando o erro é de dado inválido: as regras
+/// de um modelo que falharam antes de gravar, ou o `unico` que o banco
+/// recusou. É o mapa campo → mensagem do `validar()` (T118), e na rota vira
+/// o 422 da F2, e não o 500.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Erro {
+    pub mensagem: String,
+    pub campos: std::collections::BTreeMap<String, String>,
+}
+
+impl Erro {
+    pub fn novo(mensagem: impl Into<String>) -> Self {
+        Erro {
+            mensagem: mensagem.into(),
+            campos: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// O registro de `modelo` não passou: a mensagem junta os campos, na
+    /// ordem do nome, para o `main` que não trata o erro.
+    pub fn invalido(
+        modelo: &str,
+        campos: impl IntoIterator<Item = (String, String)>,
+    ) -> Self {
+        let campos: std::collections::BTreeMap<String, String> = campos.into_iter().collect();
+        let lista: Vec<String> = campos.iter().map(|(c, m)| format!("{c}: {m}")).collect();
+        Erro {
+            mensagem: format!("o registro de '{modelo}' é inválido: {}.", lista.join("; ")),
+            campos,
+        }
+    }
+}
+
+impl std::fmt::Display for Erro {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.mensagem)
+    }
+}
+
+impl std::error::Error for Erro {}
+
+/// O fim de um `main` falível: o código de saída do programa, ou — se um
+/// erro subiu até aqui — a mensagem dele em stderr e o código 1. É o mesmo
+/// comportamento que `abortar` dava a um erro de capability antes da T116.
+pub fn encerrar(resultado: Result<i64, Erro>) -> i64 {
+    match resultado {
+        Ok(codigo) => codigo,
+        Err(erro) => {
+            eprintln!("{erro}");
+            1
+        }
+    }
+}
+
+/// Roda o `main` assíncrono até o fim, num executor de uma thread só — o
+/// equivalente ao `#[tokio::main(flavor = "current_thread")]`, sem a macro
+/// (e sem compilar `syn` em todo programa). Só existe com a feature
+/// `assincrono`, que o titanc liga quando a `main` tem esse efeito.
+#[cfg(feature = "assincrono")]
+pub fn executar<F: std::future::Future>(futuro: F) -> F::Output {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("não foi possível iniciar o executor assíncrono: {e}");
+            std::process::exit(1);
+        });
+    executor.block_on(futuro)
+}
+
+/// O tipo `decimal` (T146): ponto fixo exato, o mesmo do `decimal.js`.
+pub mod decimal;
+pub use decimal::Decimal;
+pub mod datas;
+pub use datas::{Data, DataHora};
+pub mod relacao;
+pub use relacao::Relacao;
+
+/// O render dos templates (Titan Web, T136): o código que o desaçúcar da
+/// `visao` gera chama estas três funções. O alvo JS tem as mesmas, com o
+/// mesmo resultado, em `titan-cliente/js/nucleo.js`.
+pub mod html {
+    /// Escapa texto para dentro de um elemento ou de um atributo entre
+    /// aspas: `&`, `<`, `>`, `"` e `'`.
+    pub fn escapa(s: &str) -> String {
+        let mut saida = String::with_capacity(s.len());
+        for c in s.chars() {
+            match c {
+                '&' => saida.push_str("&amp;"),
+                '<' => saida.push_str("&lt;"),
+                '>' => saida.push_str("&gt;"),
+                '"' => saida.push_str("&quot;"),
+                '\'' => saida.push_str("&#39;"),
+                c => saida.push(c),
+            }
+        }
+        saida
+    }
+
+    /// `{x}` de um `T?` no template (T190): o `nil` não escreve nada.
+    pub fn opcional<T: ToString>(v: &Option<T>) -> String {
+        v.as_ref().map_or_else(String::new, T::to_string)
+    }
+
+    /// Um URL vindo de dado (`href={x}`, `src={x}`): `javascript:`,
+    /// `vbscript:` e `data:` viram `#`. O navegador ignora tabulação e
+    /// quebra de linha dentro do URL e os espaços e controles do começo, e
+    /// por isso a conferência também ignora.
+    pub fn url_segura(s: &str) -> String {
+        let limpo: String = s
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect();
+        let limpo = limpo.trim_start_matches(|c: char| c <= ' ');
+        let fim = limpo.find([':', '/', '?', '#']).unwrap_or(limpo.len());
+        if limpo[fim..].starts_with(':') {
+            let esquema = limpo[..fim].to_ascii_lowercase();
+            if matches!(esquema.as_str(), "javascript" | "vbscript" | "data") {
+                return "#".to_string();
+            }
+        }
+        s.to_string()
+    }
+
+    /// Um argumento de `rota(nome, args)` (T158) como segmento de caminho:
+    /// fora as letras e os dígitos ASCII e `-`, `.`, `_` e `~` (os "não
+    /// reservados" da RFC 3986), cada byte do UTF-8 vira `%XX`. Assim uma
+    /// `/`, um `?` ou um `..` do dado não mudam a rota. O `segmento` do
+    /// `nucleo.js` faz o mesmo.
+    pub fn segmento<T: std::fmt::Display + ?Sized>(valor: &T) -> String {
+        let texto = valor.to_string();
+        let mut saida = String::with_capacity(texto.len());
+        for b in texto.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                saida.push(b as char);
+            } else {
+                saida.push_str(&format!("%{b:02X}"));
+            }
+        }
+        // `.` e `..` sozinhos seriam lidos como o diretório atual e o de
+        // cima: codificados, o roteador os recebe como texto.
+        match saida.as_str() {
+            "." => "%2E".to_string(),
+            ".." => "%2E%2E".to_string(),
+            _ => saida,
+        }
+    }
+
+    /// As partes do HTML, numa string só.
+    pub fn junta(partes: &mut [String]) -> String {
+        partes.concat()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn escapa_os_cinco_caracteres() {
+            assert_eq!(escapa("<a href=\"x\">'&'</a> ç"), "&lt;a href=&quot;x&quot;&gt;&#39;&amp;&#39;&lt;/a&gt; ç");
+        }
+
+        #[test]
+        fn url_segura_bloqueia_os_esquemas_perigosos() {
+            for ruim in ["javascript:alert(1)", " JavaScript:x", "java\tscript:x", "\u{1}vbscript:x", "data:text/html,x"] {
+                assert_eq!(url_segura(ruim), "#", "{ruim:?}");
+            }
+            for bom in ["/a/b?c=javascript:x", "https://x.com", "mailto:a@b.c", "#topo", "a:b/c", "rel/javascript:x"] {
+                assert_eq!(url_segura(bom), bom);
+            }
+        }
+
+        #[test]
+        fn segmento_codifica_o_que_nao_e_reservado() {
+            assert_eq!(segmento(&42i64), "42");
+            assert_eq!(segmento(&-7i64), "-7");
+            assert_eq!(segmento("a b/c?d#e%f"), "a%20b%2Fc%3Fd%23e%25f");
+            assert_eq!(segmento("pão"), "p%C3%A3o");
+            assert_eq!(segmento("A-z_0.9~"), "A-z_0.9~");
+            assert_eq!(segmento(".."), "%2E%2E");
+            assert_eq!(segmento("."), "%2E");
+            assert_eq!(segmento(""), "");
+        }
+
+        #[test]
+        fn junta_concatena() {
+            assert_eq!(junta(&mut ["<p>".into(), "x".into(), "</p>".into()]), "<p>x</p>");
+        }
+    }
+}
+
+// ---- T118: validação de campos ------------------------------------------
+
+/// As conferências que o `validar()` gerado chama (T118). Cada uma registra
+/// no mapa caminho do campo → mensagem, em português, e só a **primeira**
+/// falha de cada caminho fica — é a que o formulário mostra ao lado do campo.
+pub mod validacao {
+    use std::collections::HashMap;
+
+    pub type Erros = HashMap<String, String>;
+
+    fn registra(erros: &mut Erros, campo: &str, mensagem: String) {
+        erros.entry(campo.to_string()).or_insert(mensagem);
+    }
+
+    fn quantidade(min: i64, max: i64, singular: &str, plural: &str) -> String {
+        if min == max {
+            let unidade = if min == 1 { singular } else { plural };
+            format!("deve ter exatamente {min} {unidade}")
+        } else {
+            format!("deve ter entre {min} e {max} {plural}")
+        }
+    }
+
+    /// `tamanho a..b` numa string: conta caracteres, não bytes.
+    pub fn tamanho_texto(erros: &mut Erros, campo: &str, valor: &str, min: i64, max: i64) {
+        let n = valor.chars().count() as i64;
+        if n < min || n > max {
+            registra(erros, campo, quantidade(min, max, "caractere", "caracteres"));
+        }
+    }
+
+    /// `tamanho a..b` num array ou map.
+    pub fn tamanho_itens(
+        erros: &mut Erros,
+        campo: &str,
+        n: usize,
+        min: i64,
+        max: i64,
+        singular: &str,
+        plural: &str,
+    ) {
+        let n = n as i64;
+        if n < min || n > max {
+            registra(erros, campo, quantidade(min, max, singular, plural));
+        }
+    }
+
+    pub fn minimo_inteiro(erros: &mut Erros, campo: &str, valor: i64, min: i64) {
+        if valor < min {
+            registra(erros, campo, format!("deve ser no mínimo {min}"));
+        }
+    }
+
+    pub fn maximo_inteiro(erros: &mut Erros, campo: &str, valor: i64, max: i64) {
+        if valor > max {
+            registra(erros, campo, format!("deve ser no máximo {max}"));
+        }
+    }
+
+    /// `NaN` nunca passa: não é "no mínimo" nada.
+    pub fn minimo_float(erros: &mut Erros, campo: &str, valor: f64, min: f64) {
+        if valor.is_nan() || valor < min {
+            registra(erros, campo, format!("deve ser no mínimo {min}"));
+        }
+    }
+
+    pub fn maximo_float(erros: &mut Erros, campo: &str, valor: f64, max: f64) {
+        if valor.is_nan() || valor > max {
+            registra(erros, campo, format!("deve ser no máximo {max}"));
+        }
+    }
+
+    /// `minimo` num `decimal` (T146): pelo valor, com o limite como foi
+    /// escrito.
+    pub fn minimo_decimal(erros: &mut Erros, campo: &str, valor: crate::Decimal, min: crate::Decimal) {
+        if valor < min {
+            registra(erros, campo, format!("deve ser no mínimo {min}"));
+        }
+    }
+
+    pub fn maximo_decimal(erros: &mut Erros, campo: &str, valor: crate::Decimal, max: crate::Decimal) {
+        if valor > max {
+            registra(erros, campo, format!("deve ser no máximo {max}"));
+        }
+    }
+
+    /// `formato email`: uma `@`, parte local e domínio não vazios, domínio
+    /// com ponto e rótulos não vazios, sem espaço; até 254 caracteres. É a
+    /// conferência de forma — se a caixa existe, só um e-mail de verdade diz.
+    pub fn email(erros: &mut Erros, campo: &str, valor: &str) {
+        if !e_email(valor) {
+            registra(erros, campo, "deve ser um e-mail válido".to_string());
+        }
+    }
+
+    pub fn e_email(v: &str) -> bool {
+        if v.len() > 254 || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return false;
+        }
+        let Some((local, dominio)) = v.split_once('@') else {
+            return false;
+        };
+        !local.is_empty()
+            && !dominio.contains('@')
+            && dominio.contains('.')
+            && dominio.split('.').all(|rotulo| {
+                !rotulo.is_empty() && !rotulo.starts_with('-') && !rotulo.ends_with('-')
+            })
+    }
+
+    /// `formato url`: `http://` ou `https://` seguido de um host sem espaço.
+    pub fn url(erros: &mut Erros, campo: &str, valor: &str) {
+        if !e_url(valor) {
+            registra(
+                erros,
+                campo,
+                "deve ser uma URL válida (http:// ou https://)".to_string(),
+            );
+        }
+    }
+
+    pub fn e_url(v: &str) -> bool {
+        let resto = v
+            .strip_prefix("https://")
+            .or_else(|| v.strip_prefix("http://"));
+        let Some(resto) = resto else {
+            return false;
+        };
+        let host = resto.split(['/', '?', '#']).next().unwrap_or("");
+        !host.is_empty()
+            && !v.chars().any(|c| c.is_whitespace() || c.is_control())
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+    }
+
+    pub fn um_de_texto(erros: &mut Erros, campo: &str, valor: &str, opcoes: &[&str]) {
+        if !opcoes.contains(&valor) {
+            registra(
+                erros,
+                campo,
+                format!("deve ser um destes: {}", opcoes.join(", ")),
+            );
+        }
+    }
+
+    pub fn um_de_inteiro(erros: &mut Erros, campo: &str, valor: i64, opcoes: &[i64]) {
+        if !opcoes.contains(&valor) {
+            let lista: Vec<String> = opcoes.iter().map(|n| n.to_string()).collect();
+            registra(
+                erros,
+                campo,
+                format!("deve ser um destes: {}", lista.join(", ")),
+            );
+        }
+    }
+
+    /// `formato "regex"`: a expressão tem de casar com o valor **inteiro**.
+    /// Cada padrão é compilado uma vez por processo.
+    #[cfg(feature = "regex")]
+    pub fn formato(erros: &mut Erros, campo: &str, valor: &str, padrao: &str) {
+        use std::sync::{LazyLock, Mutex};
+        static CACHE: LazyLock<Mutex<HashMap<String, Option<regex::Regex>>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        let casa = {
+            let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .entry(padrao.to_string())
+                .or_insert_with(|| regex::Regex::new(&format!("^(?:{padrao})$")).ok())
+                .as_ref()
+                .is_some_and(|re| re.is_match(valor))
+        };
+        if !casa {
+            registra(erros, campo, "não está no formato esperado".to_string());
+        }
+    }
+
+    /// Os erros de um record aninhado, com o caminho do campo na frente.
+    pub fn aninhado(erros: &mut Erros, prefixo: &str, sub: Erros) {
+        for (campo, mensagem) in sub {
+            erros
+                .entry(format!("{prefixo}.{campo}"))
+                .or_insert(mensagem);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// T127: no modo servidor, o erro fatal sobe como `panic` com a
+    /// mensagem, para o servidor responder 500 e seguir. Nenhum outro teste
+    /// deste módulo aborta, então ligar o modo aqui não muda os outros.
+    #[test]
+    fn abortar_no_modo_servidor_sobe_com_a_mensagem() {
+        ativar_modo_servidor();
+        let carga = std::panic::catch_unwind(|| array_get(&[1_i64], 5)).expect_err("aborta");
+        let erro = carga.downcast_ref::<ErroDeExecucao>().expect("carga do abortar");
+        assert_eq!(erro.0, "índice 5 fora da faixa (array tem 1 elementos)");
+    }
 
     #[test]
     fn concat_junta_as_duas_partes() {
@@ -823,6 +1274,25 @@ mod tests {
     // --- shl / shr ---------------------------------------------------------
 
     #[test]
+    fn imod_e_o_resto_truncado_com_o_sinal_do_dividendo() {
+        assert_eq!(imod(7, 2), 1);
+        assert_eq!(imod(-7, 2), -1);
+        assert_eq!(imod(7, -2), 1);
+        assert_eq!(imod(-7, -2), -1);
+        assert_eq!(imod(0, 5), 0);
+    }
+
+    #[test]
+    fn imod_por_zero_e_erro_e_por_menos_um_nao_transborda() {
+        assert_eq!(
+            imod_checked(1, 0),
+            Err("resto de divisão inteira por zero".to_string())
+        );
+        assert_eq!(imod(i64::MIN, -1), 0);
+        assert_eq!(imod(i64::MAX, -1), 0);
+    }
+
+    #[test]
     fn shift_com_deslocamento_usual() {
         assert_eq!(shl(1, 10), 1024);
         assert_eq!(shr(1024, 10), 1);
@@ -1014,4 +1484,99 @@ mod tests {
         let s = unsafe { ffi_string(bytes.as_ptr() as *const std::os::raw::c_char) };
         assert_eq!(s, "a\u{FFFD}b");
     }
+
+    #[test]
+    fn encerrar_devolve_o_codigo_ou_1_no_erro() {
+        assert_eq!(encerrar(Ok(7)), 7);
+        assert_eq!(encerrar(Err(Erro::novo("o arquivo sumiu"))), 1);
+        assert_eq!(Erro::novo("x").to_string(), "x");
+    }
+
+    #[cfg(feature = "assincrono")]
+    #[test]
+    fn executar_roda_um_futuro_ate_o_fim() {
+        assert_eq!(executar(async { 40 + 2 }), 42);
+    }
+
+    #[test]
+    fn validacao_nos_limites() {
+        use validacao::*;
+        let mut e = Erros::new();
+        tamanho_texto(&mut e, "a", "x", 1, 3);
+        tamanho_texto(&mut e, "b", "xyz", 1, 3);
+        tamanho_texto(&mut e, "c", "ação", 1, 4); // 4 caracteres, 6 bytes
+        assert!(e.is_empty(), "{e:?}");
+        tamanho_texto(&mut e, "a", "", 1, 3);
+        tamanho_texto(&mut e, "b", "wxyz", 1, 3);
+        tamanho_texto(&mut e, "c", "ab", 3, 3);
+        tamanho_texto(&mut e, "d", "ab", 1, 1);
+        assert_eq!(e["a"], "deve ter entre 1 e 3 caracteres");
+        assert_eq!(e["b"], "deve ter entre 1 e 3 caracteres");
+        assert_eq!(e["c"], "deve ter exatamente 3 caracteres");
+        assert_eq!(e["d"], "deve ter exatamente 1 caractere");
+
+        let mut e = Erros::new();
+        minimo_inteiro(&mut e, "a", 0, 0);
+        maximo_inteiro(&mut e, "b", 10, 10);
+        minimo_float(&mut e, "c", 0.5, 0.5);
+        assert!(e.is_empty());
+        minimo_inteiro(&mut e, "a", -1, 0);
+        maximo_inteiro(&mut e, "b", 11, 10);
+        minimo_float(&mut e, "c", f64::NAN, 0.0);
+        maximo_float(&mut e, "d", 2.5, 2.0);
+        assert_eq!(e["a"], "deve ser no mínimo 0");
+        assert_eq!(e["b"], "deve ser no máximo 10");
+        assert_eq!(e["c"], "deve ser no mínimo 0");
+        assert_eq!(e["d"], "deve ser no máximo 2");
+    }
+
+    #[test]
+    fn email_url_e_um_de() {
+        use validacao::*;
+        for ok in ["a@b.co", "nome.sobrenome+tag@sub.exemplo.com.br"] {
+            assert!(e_email(ok), "{ok}");
+        }
+        for ruim in ["", "a", "a@", "@b.co", "a@b", "a@@b.co", "a b@c.co", "a@b..co", "a@-b.co"] {
+            assert!(!e_email(ruim), "{ruim}");
+        }
+        for ok in ["https://exemplo.com", "http://localhost:3000/x?y=1"] {
+            assert!(e_url(ok), "{ok}");
+        }
+        for ruim in ["exemplo.com", "ftp://x.com", "https://", "https:// x.com", "https://.x"] {
+            assert!(!e_url(ruim), "{ruim}");
+        }
+        let mut e = Erros::new();
+        um_de_texto(&mut e, "t", "fisico", &["fisico", "digital"]);
+        um_de_inteiro(&mut e, "n", 2, &[1, 2]);
+        assert!(e.is_empty());
+        um_de_texto(&mut e, "t", "outro", &["fisico", "digital"]);
+        um_de_inteiro(&mut e, "n", 3, &[1, 2]);
+        assert_eq!(e["t"], "deve ser um destes: fisico, digital");
+        assert_eq!(e["n"], "deve ser um destes: 1, 2");
+    }
+
+    #[test]
+    fn primeira_falha_fica_e_aninhado_prefixa() {
+        use validacao::*;
+        let mut e = Erros::new();
+        minimo_inteiro(&mut e, "x", -1, 0);
+        maximo_inteiro(&mut e, "x", -1, -5);
+        assert_eq!(e["x"], "deve ser no mínimo 0");
+        let mut sub = Erros::new();
+        minimo_float(&mut sub, "preco", -1.0, 0.0);
+        aninhado(&mut e, "itens[2]", sub);
+        assert_eq!(e["itens[2].preco"], "deve ser no mínimo 0");
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn formato_regex_casa_o_valor_inteiro() {
+        use validacao::*;
+        let mut e = Erros::new();
+        formato(&mut e, "cep", "01234-567", "[0-9]{5}-[0-9]{3}");
+        assert!(e.is_empty());
+        formato(&mut e, "cep", "x01234-567", "[0-9]{5}-[0-9]{3}");
+        assert_eq!(e["cep"], "não está no formato esperado");
+    }
 }
+

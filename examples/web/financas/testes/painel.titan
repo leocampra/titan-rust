@@ -1,0 +1,100 @@
+-- Os testes do painel: as somas, a frequência e o que cada pessoa vê.
+import categorias
+import contas
+import formata
+import ganhos
+import gastos
+import painel
+import teste
+
+local function pessoa(nome: string): contas.Usuario
+    return contas.Usuario.criar({nome = nome, email = nome .. "@exemplo.com", senha_resumo = nome})
+end
+
+local function gasta(u: contas.Usuario, lugar: string, valor: decimal, dia: data, categoria: integer?)
+    gastos.Gasto.criar({dono_id = u.id, lugar = lugar, valor = valor, dia = dia, categoria_id = categoria, descricao = nil, recibo = nil})
+end
+
+-- Março de 2026 começa num domingo e tem 31 dias.
+local function com_lancamentos(): contas.Usuario
+    local u = pessoa("Ana")
+    local mercado = categorias.Categoria.criar({dono_id = u.id, nome = "Mercado", palavras = nil})
+    local casa = categorias.Categoria.criar({dono_id = u.id, nome = "Casa", palavras = nil})
+    ganhos.Ganho.criar({dono_id = u.id, descricao = "Salário", valor = 3000.00, dia = "2026-03-05"})
+    gasta(u, "Aluguel", 1200.00, "2026-03-05", casa.id)
+    gasta(u, "Padaria", 10.00, "2026-03-02", mercado.id)
+    gasta(u, "Padaria", 20.00, "2026-03-09", mercado.id)
+    gasta(u, "Padaria", 30.00, "2026-03-31", mercado.id)
+    gasta(u, "Feira", 40.00, "2026-03-07", nil)
+    gasta(u, "Aluguel", 1100.00, "2026-02-05", casa.id)
+    return u
+end
+
+function teste_onde_mais_gasta_e_com_que_frequencia()
+    local u = com_lancamentos()
+    local p = painel.monta(u, "2026-03-15", "2026-05-20", nil)
+    teste.igual(p.nome_do_mes, "março de 2026")
+    teste.confere(p.ganhos == 3000.00 and p.gastos == 1300.00 and p.saldo == 1700.00)
+    teste.igual(p.quantos, 5)
+    teste.igual(p.ritmo, "Um a cada 6,2 dias")
+    teste.igual(p.comparacao, formata.moeda(200.00, "BRL") .. " a mais que em fevereiro de 2026")
+
+    -- Por valor, a casa vem antes; por vezes, o mercado.
+    teste.igual(#p.categorias, 3)
+    teste.igual(p.categorias[1].nome, "Casa")
+    teste.confere(p.categorias[1].barra_do_total == 100.0 and p.categorias[1].parte == 92.3)
+    teste.igual(p.categorias_por_vezes[1].nome, "Mercado")
+    teste.igual(p.categorias_por_vezes[1].vezes, 3)
+    teste.confere(p.categorias_por_vezes[1].media == 20.00)
+    teste.igual(p.categorias[3].nome, "Sem categoria")
+    teste.igual(p.lugares_por_vezes[1].nome, "Padaria")
+
+    -- Dia 2, 9 (segundas) e 31 (terça); 5 é quinta, e 7, sábado.
+    teste.igual(p.semana[1].vezes, 2)
+    teste.igual(p.semana[1].altura, 140)
+    teste.igual(p.semana[2].vezes, 1)
+    teste.igual(p.semana[7].vezes, 0)
+
+    -- No mês que ainda corre, conta até hoje: 5 gastos em 10 dias.
+    local ate_hoje = painel.monta(u, nil, "2026-03-10", nil)
+    teste.igual(ate_hoje.ritmo, "Um a cada 2 dias")
+
+    teste.igual(#p.meses, 6)
+    teste.igual(p.meses[6].curto, "mar")
+    teste.confere(p.meses[5].gastos == 1100.00 and p.meses[5].ganhos == 0.00)
+    teste.igual(p.marcas[1].texto, "0")
+    teste.igual(p.marcas[#p.marcas].texto, "3.000")
+end
+
+function teste_o_resto_vira_uma_linha()
+    local u = pessoa("Ana")
+    for i = 1, 12 do
+        gasta(u, "Lugar " .. i, 10.00, "2026-03-02", nil)
+    end
+    local p = painel.monta(u, "2026-03-15", "2026-03-15", nil)
+    teste.igual(#p.lugares, 8)
+    teste.igual(p.lugares[8].nome, "Outros (5)")
+    teste.confere(p.lugares[8].total == 50.00)
+    teste.igual(p.lugares[8].vezes, 5)
+end
+
+function teste_a_pagina_e_so_de_quem_entrou()
+    local u = com_lancamentos()
+    local n = teste.navegador()
+    teste.igual(n:abre("/painel").destino, "/entrar?volta=%2Fpainel")
+    teste.igual(n:abre("/").destino, "/entrar")
+    n:entra(u.id, u.versao_da_sessao)
+    teste.igual(n:abre("/").destino, "/painel")
+    local r = n:abre("/painel?mes=2026-03-01")
+    teste.igual(r.status, 200)
+    teste.contem(r.corpo, "Onde você mais gasta")
+    teste.contem(r.corpo, "aria-pressed=\"true\"")
+
+    -- A Bia começa do zero, e o painel vazio convida a lançar.
+    local bia = pessoa("Bia")
+    local dela = teste.navegador()
+    dela:entra(bia.id, bia.versao_da_sessao)
+    r = dela:abre("/painel?mes=2026-03-01")
+    teste.contem(r.corpo, "Lance o primeiro")
+    teste.igual(#painel.monta(bia, nil, "2026-03-15", nil).categorias, 0)
+end

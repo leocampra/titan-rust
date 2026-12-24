@@ -1,0 +1,27 @@
+<ui.Moldura titulo={produto.nome}>
+  <p class="trilha"><a href={rota("inicio")}>Produtos</a> › {produto.categoria}</p>
+  {#se #aviso > 0}<p class="aviso" role="status">{aviso}</p>{/se}
+  <section class="detalhe">
+    <h1>{produto.nome}</h1>
+    {#se produto.foto ~= nil}<img class="foto" src={rota("fotos.mostra", produto.id)} alt={"Foto de " .. produto.nome}>{/se}
+    <p>{produto.descricao}</p>
+    <ui.Preco centavos={produto.centavos} />
+    <carrinho.Comprar produto={produto.id} carregar="visivel" />
+    {#se administra}<p class="gestao"><a href={rota("fotos.trocar", produto.id)}>Trocar a foto</a> · <a href="/admin">Administração</a></p>{/se}
+  </section>
+  <section class="avaliacoes">
+    <h2>Avaliações</h2>
+    <p class="resumo">{avaliacoes.resumo(opinioes)}</p>
+    {#para a em opinioes}
+      <article class="avaliacao">
+        <p><strong>{a.nome}</strong> <span class="estrelas" role="img" aria-label={"nota " .. a.nota .. " de 5"}>{avaliacoes.estrelas(a.nota)}</span></p>
+        {#se #a.comentario > 0}<p>{a.comentario}</p>{/se}
+      </article>
+    {/para}
+    <p><a href={rota("avaliar", produto.id)}>Avaliar este produto</a></p>
+  </section>
+  {#se #relacionados > 0}
+    <h2>Da mesma categoria</h2>
+    <div class="grade">{#para r em relacionados}<ui.Cartao produto={r} />{/para}</div>
+  {/se}
+</ui.Moldura>

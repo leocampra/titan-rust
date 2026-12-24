@@ -1149,3 +1149,116 @@ deixa de existir na forma atual.
 **Redox segue fora de escopo** — o alvo é Linux nativo via cargo.
 
 A lista de tarefas executável da Fase 5 (T59–T92) está no `PRD.md`.
+
+---
+
+# Fase 6 — Data Runtime acelerado
+
+O `titan-data` nasceu na Fase 3 como uma fina camada sobre o Polars: CSV,
+dimensões e quatro agregações. O objetivo agora é maior: unir o melhor do Pandas
+e do NumPy num só runtime, e rodar o que for pesado na GPU.
+
+## A investigação que redesenhou a ideia
+
+A ideia inicial era fazer um fork do cudf (a biblioteca de DataFrame em GPU da
+NVIDIA) e trocar o CUDA por OpenCL. Medido, o caminho não fecha:
+
+- **O Polars em Rust não usa CUDA.** No Polars Python, a GPU é o `cudf_polars`,
+  124 mil linhas de **Python** que recebem o plano otimizado e chamam o
+  libcudf (226 mil linhas de C++/CUDA). Nada disso cabe num runtime Rust nativo.
+- **Mas o gancho existe em Rust:** `LazyFrame::_collect_post_opt` entrega o plano
+  já otimizado, e a parte suportada pode ser trocada por um `AnonymousScan`. É o
+  mesmo ponto que o `cudf_polars` usa no Python.
+
+Então o cudf vira **referência de design**, e o que interessa dele é reescrito em
+Rust, num crate deste workspace.
+
+## As decisões desta fase
+
+**1. `titan-gpu` é o cudf reescrito em Rust.** Modelo de coluna com máscara de
+nulos, kernels e um executor que traduz o plano do Polars. O que não é
+suportado devolve **a consulta inteira** para a CPU, nunca um resultado parcial,
+como faz o `cudf_polars`.
+
+**2. A GPU é acessada por OpenCL, não CUDA,** via FFI para a `OpenCL::Compute`:
+a lib C++ criada no fork do OpenCL-SDK como contraparte de Thrust/CUB, RMM,
+jitify, cuCollections, nvcomp e KvikIO.
+
+**3. Polars por fork e toolchain fixado** (ADR 0027). O fork exige Rust ≥1.95; o
+workspace fixa o 1.99.0, e o `titanc` leva o toolchain e o `[patch]` do
+`hashbrown` a cada projeto gerado.
+
+**4. O contrato `data.*` não muda** (ADR 0015). A GPU é detalhe interno, ligada
+por feature e por `TITAN_DATA_ENGINE`.
+
+## O que a fase cobre
+
+```text
+Fatia 0   titan-data sobre o fork do Polars, toolchain 1.99   (T93, concluída)
+Fatia 1   soma/média/mín/máx na GPU, ponta a ponta, com fallback   (T94–T100)
+Fatia 2   expressões, filtros, sort, slice, cast
+Fatia 3   groupby, join, distinct
+Fatia 4   colunas residentes na GPU, ndarray estilo NumPy, strings, IO direto
+```
+
+## Divergências deliberadas, registradas em ADR
+
+| ADR | Decisão |
+|---|---|
+| 0027 | Toolchain fixado em 1.99.0 e Polars por fork local |
+| 0028 | `titan-gpu` como cudf reescrito em Rust, sobre OpenCL (Fatia 1) |
+
+A lista de tarefas executável está no `PRD.md` (T93 em diante). O planejamento
+completo, com os repositórios vizinhos, está em `../plano.md`.
+
+---
+
+# Fase 7 — Titan Web
+
+As Fases 0–6 entregaram uma linguagem completa, que compila para Rust nativo, com
+módulos, capabilities e um Data Runtime acelerado. A Fase 7 usa tudo isso para
+construir um **framework web MVC** que une o melhor do Laravel, do Django e do
+FastAPI. Ao compilar, um projeto gera **dois builds**: o servidor (binário Rust,
+sobre axum e sqlx) e o cliente (módulos ES, HTML5 e CSS3, emitidos pelo próprio
+`titanc`, sem Node no build).
+
+## O que falta na linguagem
+
+Records, enums, módulos e capabilities já bastam para os modelos. Faltam:
+métodos em record (o checker recusa), código assíncrono, propagação de erro (toda
+falha de runtime chama `process::exit(1)`, o que derrubaria um servidor), JSON,
+um segundo alvo de compilação (JavaScript) e templates.
+
+## As decisões desta fase
+
+Do usuário:
+
+1. **Renderização por rota, com critério de segurança:** tela informativa pode ser
+   SPA (`como tela`); formulário e tudo que altera dados vai por SSR (`pagina`, o
+   padrão). O compilador recusa formulário de alteração dentro de uma tela.
+2. **Três bancos:** PostgreSQL, MySQL e SQLite.
+3. **Declarações novas:** `modelo`, `rotas` e `componente`.
+
+Recomendadas, confirmadas nos ADRs de cada fatia: efeitos inferidos
+(`assincrono`, `falivel`, `escreve`) que o programador nunca escreve; nenhuma
+função como valor (rotas e eventos são ligados por nome); build do cliente com oxc
+e lightningcss, sem Node; uma só DSL de expressões de coluna para o ORM e para o
+`data.*` (fecha a T104); segurança verificada pelo compilador.
+
+## O que a fase cobre
+
+```text
+F0   métodos em record, efeitos inferidos, JSON, regras de validação   (T115–T119)
+F1   segundo alvo: Titan → JavaScript, com oráculo Rust × JS            (T120–T125)
+F2   servidor HTTP e rotas tipadas, OpenAPI, CLI `titan`
+F3   componentes e templates nos dois alvos: aqui os dois builds existem
+F4   modelos, ORM e migrações nos três bancos
+F5   formulários, CSRF, sessões e a política de segurança completa
+F6   baterias: auth, admin automático, filas, e-mail, cache, arquivos
+F7   DX e produção: scaffold, LSP nos templates, deploy em binário único
+```
+
+O planejamento completo, com exemplos de código, arquitetura, riscos e
+verificação, está em `../plano-web.md`. As tarefas estão no `PRD.md` (T115 em
+diante). Testes com navegador real e com imagens de Postgres e MySQL rodam no
+servidor de homologação, nunca no disco local.

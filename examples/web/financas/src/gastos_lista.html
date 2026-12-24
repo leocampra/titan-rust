@@ -1,0 +1,35 @@
+<contas.Moldura titulo={titulo}>
+<section class="recurso">
+  <h1>{titulo}</h1>
+  {#se aviso ~= nil}<p class="aviso" role="status">{aviso}</p>{/se}
+  <p class="acoes">
+    <a class="botao" href={rota("gastos.novo")}>Novo gasto</a>
+    {#se filtrado}<a href={rota("gastos.lista")}>Ver todos</a>{/se}
+    {#se quantos > 0}<a href={planilha}>Baixar a planilha</a>{/se}
+  </p>
+  {#se quantos == 0}
+    <p>Nada por aqui ainda.</p>
+  {:senao}
+    <p class="dica">{quantos} {#se quantos == 1}gasto{:senao}gastos{/se}, {formata.moeda(total, "BRL")}</p>
+    <div class="rolagem">
+    <table>
+      <thead><tr><th scope="col">Dia</th><th scope="col">Lugar</th><th scope="col">Categoria</th><th scope="col" class="numero">Valor</th></tr></thead>
+      <tbody>
+        {#para g em linhas}
+          <tr>
+            <td>{formata.data(g.dia)}</td>
+            <td><a href={rota("gastos.mostra", g.id)}>{g.lugar}</a>{#se g.descricao ~= nil} <span class="dica">{g.descricao}</span>{/se}{#se g.tem_recibo} <span class="dica">· recibo</span>{/se}</td>
+            <td>{#se g.categoria == nil}<a href={rota("gastos.edita", g.id)}>Escolher</a>{:senao}{g.categoria}{/se}</td>
+            <td class="numero">{formata.moeda(g.valor, "BRL")}</td>
+          </tr>
+        {/para}
+      </tbody>
+    </table>
+    </div>
+    <nav class="paginas" aria-label="Páginas">
+      {#se anterior ~= nil}<a href={anterior}>Anterior</a>{/se}
+      {#se proxima ~= nil}<a href={proxima}>Próxima</a>{/se}
+    </nav>
+  {/se}
+</section>
+</contas.Moldura>

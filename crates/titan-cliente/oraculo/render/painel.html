@@ -1,0 +1,9 @@
+<section class="painel{#se aberto} aberto{/se}" data-cliques="{cliques}">
+  <h2 title="{titulo}">{titulo} ({#lista})</h2>
+  <Etiqueta texto="nota {nota}" forte={nota > 5.0} />
+  <p class="valores" data-dia="{dia}">{preco} em {dia}, vence {tempo.formata(tempo.soma_dias(dia, cliques * 31), "dd/mm/aaaa")}</p>
+  <p class="filtro"><input type="search" oninput={filtra} value="{filtro}"><input type="checkbox" onchange={so} checked={so_feitos}> {filtro}{#se so_feitos} (só feitos){/se}</p>
+  <ul>{#para i em lista}{#se not so_feitos or i.feito}<li class="{#se i.feito}feito{:senao se i.id % 2 == 0}par{:senao}impar{/se}"><a href={i.url}>{i.nome}</a> <input type="checkbox" checked={i.feito}><input type="text" value="{i.nome}"></li>{/se}{:vazio}<li>vazio</li>{/para}</ul>
+  {#se aberto}<p>aberto: {cliques}</p>{:senao}<p hidden>fechado</p>{/se}
+  <button onclick={alterna}>alterna</button><button onclick={marca}>marca</button>
+</section>

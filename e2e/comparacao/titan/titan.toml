@@ -1,0 +1,11 @@
+# A API da comparação (T196) em Titan. As outras três fazem o mesmo.
+[pacote]
+nome = "comparacao"
+principal = "src/app.titan"
+
+[modulos]
+loja = "src/loja.titan"
+paginas = "src/paginas.titan"
+
+[web]
+bancos = ["postgres"]

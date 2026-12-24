@@ -13,3 +13,19 @@ repository = "https://github.com/leonardo/titan-rust"
 
 [workspace.dependencies]
 titan-runtime = { path = "crates/titan-runtime" }
+titan-cliente = { path = "crates/titan-cliente" }
+
+# O fork do Polars (ADR 0027) usa `HashTable::prefetch_*`, que só existe no
+# hashbrown do pola-rs. O `[patch]` do workspace do Polars não se propaga para
+# quem o usa como dependência, então é repetido aqui — e o titanc o repete no
+# Cargo.toml gerado de todo programa com `import data` (`driver.rs`).
+[patch.crates-io]
+hashbrown = { git = "https://github.com/pola-rs/hashbrown", rev = "d76a6f81abd8f388676aff15068236a8d21c7e1a" }
+
+# O fork do Polars entra por caminho e o Cargo o trata como pacote local:
+# sem isto, cada build de teste guarda debuginfo e cache incremental do
+# Polars inteiro (14 GB medidos em 2026-10-13). Só o código do workspace
+# precisa de debug.
+[profile.dev.package."*"]
+debug = false
+incremental = false

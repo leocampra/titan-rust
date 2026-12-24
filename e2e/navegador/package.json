@@ -1,0 +1,9 @@
+{
+  "name": "titan-e2e-navegador",
+  "private": true,
+  "type": "module",
+  "description": "T144: os testes no navegador do Titan Web. Rodam no servidor de homologação (rodar.sh), nunca no disco local.",
+  "devDependencies": {
+    "@playwright/test": "1.64.1"
+  }
+}

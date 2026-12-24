@@ -1,0 +1,447 @@
+-- Os gastos e os recibos deles, em /gastos. Começou com `titan gerar recurso`;
+-- a categoria automática, os recibos, o filtro e a planilha vieram depois.
+--
+-- Cada registro é de quem o criou: toda consulta começa pelo dono, e o de outra
+-- pessoa responde 404, como o que não existe.
+import web
+import sessao
+import arquivos
+import formata
+import tempo
+import texto
+import categorias
+import contas
+
+modelo Gasto
+    dono: contas.Usuario
+    lugar: string         tamanho 1..80
+    descricao: string?    tamanho 1..200
+    valor: decimal        minimo 0.01, maximo 9999999999.99, casas 2
+    dia: data             indice
+    categoria: categorias.Categoria?
+    -- Onde o recibo está no armazenamento, se há um.
+    recibo: string?       tamanho 1..120
+    criado_em: data_hora  automatico
+end
+
+-- O que o formulário manda. O dono não está aqui: é quem entrou, e nunca vem de
+-- fora.
+record DadosDeGasto
+    lugar: string           tamanho 1..80
+    descricao: string?      tamanho 1..200
+    valor: decimal          minimo 0.01, maximo 9999999999.99
+    dia: data
+    categoria_id: integer?
+    recibo: web.Arquivo?    tamanho_maximo "5 MB", tipos "image/png", "image/jpeg", "image/webp", "application/pdf"
+end
+
+-- O que o endereço da lista pode pedir. `sem` são os gastos sem categoria.
+record Filtro
+    mes: data?
+    categoria: integer?
+    sem: boolean?
+    pagina: integer?
+end
+
+-- Uma opção de um <select>.
+record OpcaoDeGasto
+    id: integer
+    texto: string
+    escolhida: boolean
+end
+
+record UmLugar
+    nome: string
+end
+
+-- Uma linha da lista.
+record Linha
+    id: integer
+    dia: data
+    lugar: string
+    descricao: string?
+    categoria: string?
+    valor: decimal
+    tem_recibo: boolean
+end
+
+componente GastosLista
+    prop linhas: {Linha}
+    prop titulo: string
+    prop filtrado: boolean
+    prop total: decimal
+    prop quantos: integer
+    prop planilha: string
+    prop anterior: string?
+    prop proxima: string?
+    prop aviso: string?
+    visao "gastos_lista.html"
+    estilo "gastos.css"
+end
+
+componente GastosMostra
+    prop gasto: Gasto
+    prop nome_de_categoria: string?
+    prop aviso: string?
+    visao "gastos_mostra.html"
+    estilo "gastos.css"
+end
+
+componente GastosNovo
+    prop hoje: data
+    prop lugares: {string}
+    prop opcoes_de_categoria: {OpcaoDeGasto}
+    visao "gastos_novo.html"
+    estilo "gastos.css"
+end
+
+componente GastosEdita
+    prop gasto: Gasto
+    prop opcoes_de_categoria: {OpcaoDeGasto}
+    visao "gastos_edita.html"
+    estilo "gastos.css"
+end
+
+-- O registro `qual`, se é de quem entrou.
+local function acha(u: contas.Usuario, qual: integer): Gasto?
+    return Gasto.onde(dono_id == u.id and id == qual).com(categoria).primeiro()
+end
+
+local function opcoes(u: contas.Usuario, atual: integer?): {OpcaoDeGasto}
+    local lidas: {OpcaoDeGasto} = {}
+    for item in categorias.de(u) do
+        local escolhida = false
+        if atual ~= nil then
+            escolhida = item.id == atual
+        end
+        lidas[#lidas + 1] = {id = item.id, texto = item.nome, escolhida = escolhida}
+    end
+    return lidas
+end
+
+-- O número de uma relação vem do navegador, e pode ser o de outra pessoa: só vale
+-- o que é de quem entrou.
+local function recusa(u: contas.Usuario, d: DadosDeGasto): web.Resposta?
+    local enviada? = d.categoria_id
+    if enviada ~= nil and not categorias.Categoria.onde(dono_id == u.id and id == enviada).existe() then
+        return web.invalido({["categoria_id"] = "escolha uma das opções"})
+    end
+    return nil
+end
+
+-- O último gasto no mesmo lugar, sem ligar para maiúsculas, acentos nem espaços
+-- nas pontas: "PADARIA SÃO JOÃO" e "Padaria São João" são o mesmo.
+local function mesmo_lugar(u: contas.Usuario, onde_foi: string, com_categoria: boolean): Gasto?
+    local procurado = texto.sem_acentos(texto.minusculas(texto.apara(onde_foi)))
+    local parecidos = Gasto.onde(dono_id == u.id and lugar.procura(onde_foi))
+    if com_categoria then
+        parecidos = parecidos.onde(categoria_id ~= nil)
+    end
+    for g in parecidos.ordenar_desc(id).limite(100).todos() do
+        if texto.sem_acentos(texto.minusculas(g.lugar)) == procurado then
+            return g
+        end
+    end
+    return nil
+end
+
+-- A categoria de um gasto que chegou sem ela:
+-- 1. a do último gasto no mesmo lugar: a escolha da pessoa vale mais que as
+--    palavras, e o sistema aprende com cada correção;
+-- 2. a que as palavras indicam.
+function adivinha(u: contas.Usuario, onde_foi: string, detalhe: string?): integer?
+    local anterior? = mesmo_lugar(u, onde_foi, true)
+    if anterior ~= nil then
+        return anterior.categoria_id
+    end
+    local frase = onde_foi
+    if detalhe ~= nil then
+        frase = frase .. " " .. detalhe
+    end
+    local achada? = categorias.pelas_palavras(categorias.de(u), frase)
+    if achada ~= nil then
+        return achada.id
+    end
+    return nil
+end
+
+-- Os lugares já usados, para o campo sugerir.
+local function lugares(u: contas.Usuario): {string}
+    local usados: {UmLugar} = Gasto.onde(dono_id == u.id).agrupar(lugar).ordenar_desc(contar()).limite(100)
+        .selecionar({nome = lugar})
+    local nomes: {string} = {}
+    for x in usados do
+        nomes[#nomes + 1] = x.nome
+    end
+    return nomes
+end
+
+local function nome_da(u: contas.Usuario, qual: integer?): string?
+    if qual ~= nil then
+        local c? = categorias.Categoria.onde(dono_id == u.id and id == qual).primeiro()
+        if c ~= nil then
+            return c.nome
+        end
+    end
+    return nil
+end
+
+local function endereco(f: Filtro, pagina: integer): string
+    local partes = "?pagina=" .. pagina
+    local mes? = f.mes
+    if mes ~= nil then
+        partes = partes .. "&mes=" .. mes
+    end
+    local qual? = f.categoria
+    if qual ~= nil then
+        partes = partes .. "&categoria=" .. qual
+    end
+    local sem? = f.sem
+    if sem ~= nil and sem then
+        partes = partes .. "&sem=true"
+    end
+    return partes
+end
+
+function lista(u: contas.Usuario, f: Filtro): GastosLista
+    local pagina = 1
+    local pedida? = f.pagina
+    if pedida ~= nil and pedida > 1 then
+        pagina = pedida
+    end
+    local titulo = "Gastos"
+    local filtrado = false
+    local achados = Gasto.onde(dono_id == u.id)
+    local mes? = f.mes
+    if mes ~= nil then
+        local inicio = tempo.inicio_do_mes(mes)
+        local fim = tempo.soma_meses(inicio, 1)
+        achados = achados.onde(dia >= inicio and dia < fim)
+        titulo = titulo .. " de " .. nome_do_mes(inicio)
+        filtrado = true
+    end
+    local qual? = f.categoria
+    local sem? = f.sem
+    if qual ~= nil then
+        achados = achados.onde(categoria_id == qual)
+        local nome? = nome_da(u, qual)
+        if nome ~= nil then
+            titulo = titulo .. ": " .. nome
+        end
+        filtrado = true
+    elseif sem ~= nil and sem then
+        achados = achados.onde(categoria_id == nil)
+        titulo = titulo .. " sem categoria"
+        filtrado = true
+    end
+    local quantos = achados.contar()
+    local total: decimal = 0.00
+    local somado? = achados.soma(valor)
+    if somado ~= nil then
+        total = somado
+    end
+    local linhas: {Linha} = {}
+    for g in achados.com(categoria).ordenar_desc(dia).ordenar_desc(id).pagina(pagina, 50).todos() do
+        local nome: string? = nil
+        local dela? = g.categoria
+        if dela ~= nil then
+            nome = dela.nome
+        end
+        linhas[#linhas + 1] = {
+            id = g.id,
+            dia = g.dia,
+            lugar = g.lugar,
+            descricao = g.descricao,
+            categoria = nome,
+            valor = g.valor,
+            tem_recibo = g.recibo ~= nil
+        }
+    end
+    local anterior: string? = nil
+    if pagina > 1 then
+        anterior = rota("gastos.lista") .. endereco(f, pagina - 1)
+    end
+    local proxima: string? = nil
+    if pagina * 50 < quantos then
+        proxima = rota("gastos.lista") .. endereco(f, pagina + 1)
+    end
+    return {
+        linhas = linhas,
+        titulo = titulo,
+        filtrado = filtrado,
+        total = total,
+        quantos = quantos,
+        planilha = rota("gastos.planilha") .. endereco(f, 1),
+        anterior = anterior,
+        proxima = proxima,
+        aviso = sessao.aviso()
+    }
+end
+
+function nome_do_mes(d: data): string
+    local nomes = {
+        "janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro",
+        "novembro", "dezembro"
+    }
+    return nomes[tempo.mes(d)] .. " de " .. tempo.ano(d)
+end
+
+function novo(u: contas.Usuario): GastosNovo
+    return {hoje = tempo.hoje("America/Sao_Paulo"), lugares = lugares(u), opcoes_de_categoria = opcoes(u, nil)}
+end
+
+function cria(u: contas.Usuario, d: DadosDeGasto): web.Resposta
+    local recusada? = recusa(u, d)
+    if recusada ~= nil then
+        return recusada
+    end
+    local qual? = d.categoria_id
+    if qual == nil then
+        qual = adivinha(u, d.lugar, d.descricao)
+    end
+    -- O lugar conhecido fica com o nome de antes, e a frequência conta junto.
+    local onde_foi = texto.apara(d.lugar)
+    local conhecido? = mesmo_lugar(u, d.lugar, false)
+    if conhecido ~= nil then
+        onde_foi = conhecido.lugar
+    end
+    local chave: string? = nil
+    local enviado? = d.recibo
+    if enviado ~= nil then
+        chave = arquivos.guarda(enviado, "recibos")
+    end
+    local gasto = Gasto.criar({
+        dono_id = u.id,
+        lugar = onde_foi,
+        descricao = d.descricao,
+        valor = d.valor,
+        dia = d.dia,
+        categoria_id = qual,
+        recibo = chave
+    })
+    local nome? = nome_da(u, qual)
+    if nome ~= nil then
+        sessao.avisa(formata.moeda(gasto.valor, "BRL") .. " em " .. nome .. ".")
+    else
+        sessao.avisa("Gravado sem categoria. Escolha uma, e o próximo gasto em " .. gasto.lugar .. " já vai para ela.")
+    end
+    return web.redireciona(rota("gastos.mostra", gasto.id))
+end
+
+function mostra(u: contas.Usuario, id: integer): GastosMostra?
+    local gasto? = acha(u, id)
+    if gasto ~= nil then
+        return {gasto = gasto, nome_de_categoria = nome_da(u, gasto.categoria_id), aviso = sessao.aviso()}
+    end
+    return nil
+end
+
+function edita(u: contas.Usuario, id: integer): GastosEdita?
+    local gasto? = acha(u, id)
+    if gasto ~= nil then
+        return {gasto = gasto, opcoes_de_categoria = opcoes(u, gasto.categoria_id)}
+    end
+    return nil
+end
+
+-- Sem um recibo novo, fica o que já havia.
+function atualiza(u: contas.Usuario, id: integer, d: DadosDeGasto): web.Resposta?
+    local gasto? = acha(u, id)
+    if gasto ~= nil then
+        local recusada? = recusa(u, d)
+        if recusada ~= nil then
+            return recusada
+        end
+        gasto.lugar = d.lugar
+        gasto.descricao = d.descricao
+        gasto.valor = d.valor
+        gasto.dia = d.dia
+        gasto.categoria_id = d.categoria_id
+        local enviado? = d.recibo
+        if enviado ~= nil then
+            local antigo? = gasto.recibo
+            gasto.recibo = arquivos.guarda(enviado, "recibos")
+            if antigo ~= nil then
+                arquivos.apaga(antigo)
+            end
+        end
+        gasto:salvar()
+        sessao.avisa("Alterações gravadas.")
+        return web.redireciona(rota("gastos.mostra", gasto.id))
+    end
+    return nil
+end
+
+function remove(u: contas.Usuario, id: integer): web.Resposta?
+    local gasto? = acha(u, id)
+    if gasto ~= nil then
+        local antigo? = gasto.recibo
+        if antigo ~= nil then
+            arquivos.apaga(antigo)
+        end
+        gasto:excluir()
+        sessao.avisa("Excluído.")
+        return web.redireciona(rota("gastos.lista"))
+    end
+    return nil
+end
+
+-- O recibo, só para o dono: o endereço do arquivo não serve a mais ninguém.
+function recibo(u: contas.Usuario, id: integer): web.Resposta?
+    local gasto? = acha(u, id)
+    if gasto ~= nil then
+        local chave? = gasto.recibo
+        if chave ~= nil then
+            return arquivos.serve(chave, "recibo de " .. gasto.lugar)
+        end
+    end
+    return nil
+end
+
+-- Um campo da planilha. O apóstrofo impede que um texto como "=1+1" vire uma
+-- fórmula no programa de planilhas.
+local function campo(s: string): string
+    local limpo = texto.troca(s, "\"", "\"\"")
+    if #limpo > 0 and texto.contem("=+-@", texto.sub(limpo, 1, 1)) then
+        limpo = "'" .. limpo
+    end
+    return "\"" .. limpo .. "\""
+end
+
+-- A mesma escolha da lista, inteira, para abrir num programa de planilhas.
+function planilha(u: contas.Usuario, f: Filtro): web.Resposta
+    local achados = Gasto.onde(dono_id == u.id)
+    local mes? = f.mes
+    if mes ~= nil then
+        local inicio = tempo.inicio_do_mes(mes)
+        local fim = tempo.soma_meses(inicio, 1)
+        achados = achados.onde(dia >= inicio and dia < fim)
+    end
+    local qual? = f.categoria
+    local sem? = f.sem
+    if qual ~= nil then
+        achados = achados.onde(categoria_id == qual)
+    elseif sem ~= nil and sem then
+        achados = achados.onde(categoria_id == nil)
+    end
+    local linhas: {string} = {"dia;lugar;descrição;categoria;valor"}
+    for g in achados.com(categoria).ordenar(dia).ordenar(id).todos() do
+        local detalhe = ""
+        local escrito? = g.descricao
+        if escrito ~= nil then
+            detalhe = escrito
+        end
+        local nome = ""
+        local dela? = g.categoria
+        if dela ~= nil then
+            nome = dela.nome
+        end
+        -- O decimal com vírgula, como as planilhas daqui o leem.
+        local valor_escrito = texto.troca("" .. g.valor, ".", ",")
+        linhas[#linhas + 1] = g.dia .. ";" .. campo(g.lugar) .. ";" .. campo(detalhe) .. ";" .. campo(nome) .. ";" .. valor_escrito
+    end
+    local r = web.texto(texto.junta(linhas, "\r\n"))
+    r:define_cabecalho("content-type", "text/csv; charset=utf-8")
+    r:define_cabecalho("content-disposition", "attachment; filename=\"gastos.csv\"")
+    return r
+end

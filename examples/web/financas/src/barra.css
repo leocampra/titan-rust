@@ -1,0 +1,60 @@
+.barra {
+  position: relative;
+  display: grid;
+  /* As colunas são as da lista: só assim as barras têm a mesma escala. */
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+  padding: 0.375rem 0.25rem;
+  border-radius: 6px;
+
+  & .nome {
+    overflow-wrap: anywhere;
+    line-height: 1.25;
+  }
+
+  & .nome a {
+    color: inherit;
+  }
+
+  & .trilho {
+    display: block;
+    fill: var(--gasto);
+  }
+
+  & .valor {
+    min-width: 4.5rem;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  & .dica {
+    position: absolute;
+    z-index: 2;
+    right: 0;
+    bottom: calc(100% - 0.25rem);
+    max-width: min(22rem, 100%);
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    color: var(--tinta);
+    background: var(--superficie);
+    border: 1px solid var(--linha);
+    border-radius: 8px;
+    box-shadow: 0 4px 16px rgb(0 0 0 / 0.16);
+    display: none;
+    pointer-events: none;
+  }
+
+  &:hover,
+  &:focus-within,
+  &:focus {
+    background: var(--fundo);
+  }
+
+  &:hover .dica,
+  &:focus .dica,
+  &:focus-within .dica {
+    display: block;
+  }
+}

@@ -1,0 +1,20 @@
+<contas.Moldura titulo={ganho.descricao}>
+<section class="recurso">
+  <p><a href={rota("ganhos.lista")}>Ganhos</a></p>
+  <h1>{ganho.descricao}</h1>
+  {#se aviso ~= nil}<p class="aviso" role="status">{aviso}</p>{/se}
+  <dl>
+    <dt>Valor</dt><dd>{formata.moeda(ganho.valor, "BRL")}</dd>
+    <dt>Dia</dt><dd>{formata.data(ganho.dia)}</dd>
+  </dl>
+  <p class="acoes"><a class="botao" href={rota("ganhos.edita", ganho.id)}>Editar</a> <a href={rota("ganhos.novo")}>Lançar outro</a></p>
+  <details>
+    <summary>Excluir</summary>
+    <form acao={rota("ganhos.remove", ganho.id)}>
+      <p>Não há como desfazer.</p>
+      {@erro id}
+      <button class="perigo">Excluir de vez</button>
+    </form>
+  </details>
+</section>
+</contas.Moldura>

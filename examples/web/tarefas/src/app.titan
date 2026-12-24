@@ -1,0 +1,21 @@
+-- O módulo principal: só as rotas e a página inicial. Um programa com
+-- `rotas` não declara `main`: o servidor gerado é o ponto de entrada.
+import controle
+import acesso
+
+rotas api "/api"
+    recurso "/tarefas" -> controle
+    get "/resumo" -> controle.resumo
+    grupo "/admin" com acesso.exige_token
+        post "/falha/{n}" -> controle.falha_no_meio
+        delete "/tarefas" -> controle.zera
+    end
+end
+
+rotas web
+    get "/" -> inicio
+end
+
+function inicio(): string
+    return "<h1>Tarefas</h1><p>A API está em <a href=\"/docs\">/docs</a>.</p>"
+end

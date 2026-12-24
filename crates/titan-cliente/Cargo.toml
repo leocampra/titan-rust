@@ -1,0 +1,9 @@
+[package]
+name = "titan-cliente"
+description = "Runtime JavaScript da linguagem Titan (o alvo cliente do titanc), embutido como texto."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

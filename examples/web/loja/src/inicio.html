@@ -1,0 +1,12 @@
+<ui.Moldura titulo="Produtos">
+  {#se #aviso > 0}<p class="aviso" role="status">{aviso}</p>{/se}
+  <h1>Produtos</h1>
+  <p class="resumo">{total} produtos no catálogo.</p>
+  <div class="grade">
+    {#para p em produtos}
+      <ui.Cartao produto={p}><a class="ver" href={rota("detalhe", p.id)}>Ver detalhes</a></ui.Cartao>
+    {:vazio}
+      <p>Nenhum produto.</p>
+    {/para}
+  </div>
+</ui.Moldura>

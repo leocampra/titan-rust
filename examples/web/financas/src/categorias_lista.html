@@ -1,0 +1,30 @@
+<contas.Moldura titulo="Categorias">
+<section class="recurso">
+  <h1>Categorias</h1>
+  {#se aviso ~= nil}<p class="aviso" role="status">{aviso}</p>{/se}
+  <p class="dica">Um gasto sem categoria vai para a que você já usou naquele lugar. No primeiro, valem as palavras.</p>
+  <p><a class="botao" href={rota("categorias.novo")}>Nova categoria</a></p>
+  {#se #categorias == 0}
+    <p>Nenhuma categoria ainda. Crie as suas, ou comece pelas mais comuns.</p>
+    <form acao={rota("categorias.sugere")}><button>Criar as categorias sugeridas</button></form>
+  {:senao}
+    <div class="rolagem">
+    <table>
+      <thead><tr><th scope="col">Nome</th><th scope="col">Palavras</th></tr></thead>
+      <tbody>
+        {#para categoria em categorias}
+          <tr><td><a href={rota("categorias.edita", categoria.id)}>{categoria.nome}</a></td><td>{categoria.palavras}</td></tr>
+        {/para}
+      </tbody>
+    </table>
+    </div>
+    {#se paginas > 1}
+    <nav class="paginas" aria-label="Páginas">
+      {#se pagina > 1}<a href={rota("categorias.lista") .. "?pagina=" .. (pagina - 1)}>Anterior</a>{/se}
+      <span>Página {pagina} de {paginas}</span>
+      {#se pagina < paginas}<a href={rota("categorias.lista") .. "?pagina=" .. (pagina + 1)}>Próxima</a>{/se}
+    </nav>
+    {/se}
+  {/se}
+</section>
+</contas.Moldura>

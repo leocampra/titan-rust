@@ -1,0 +1,47 @@
+.comprar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.presente,
+.bilhete {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.bilhete input {
+  font: inherit;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid #c9c9c4;
+  border-radius: 6px;
+}
+
+.previa {
+  flex-basis: 100%;
+  margin: 0;
+  font-style: italic;
+  color: #6b6b66;
+}
+
+button {
+  font: inherit;
+  padding: 0.4rem 0.8rem;
+  border: 1px solid #c9c9c4;
+  border-radius: 8px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.principal {
+  color: #fff;
+  background: #0b5cad;
+  border-color: #0b5cad;
+}
+
+.quantidade {
+  min-width: 9ch;
+  text-align: center;
+}

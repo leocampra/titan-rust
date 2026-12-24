@@ -60,8 +60,36 @@
 
 use std::collections::{HashMap, HashSet};
 
+mod consulta;
+mod registro;
+mod modelo;
+pub use modelo::snake_case;
+mod rotas;
+mod formulario;
+mod tarefas;
+mod traducao;
+
+pub use formulario::{
+    CelulaDoFormulario, FormularioResolvido, ParteDoFormulario, RecordsDoPrograma, UsoDeFormulario,
+    confere_formularios,
+};
+pub use consulta::{
+    Agregacao, Comparacao, ExpDeColuna, FINS, FimDeConsulta, KindDeColuna, PASSOS, ParteDaData, PassoDeConsulta,
+};
+pub use registro::MetodoDeRegistro;
+pub use modelo::{AlvoDeModelo, Coluna, MetaModelo, RelacaoDeModelo, TipoDeColuna};
+pub use rotas::{
+    Alvo, ArgDeMiddleware, CaminhoDaRota, Middleware, Origem, PaginaDeErro, ParametroDeRota, ParteDaRota,
+    ProvedorDeUsuario, RetornoDeRota, RotaChecada, UsoDoUsuario,
+    UsoDeRota,
+    confere_usos_de_rota, parametros_do_caminho,
+};
+pub use tarefas::{TarefaChecada, UsoDeTarefa, confere_usos_de_tarefa};
+pub use traducao::{CelulaDaTraducao, UsoDeTraducao, confere_usos_de_traducao, formata_nao_conhece};
+
 use crate::ast::{self, Args, Decl, Exp, FieldName, Loc, Program, Stat, TopLevel, Var};
 use crate::types::Type;
+use crate::efeitos::{Efeitos, Inferido};
 
 /// Erro semântico com posição (no espírito de `checker.typeerror`).
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +141,10 @@ enum SymbolKind {
     /// Local declarada com `local`; atribuições registram o `DeclId` para o
     /// fix-up de mutabilidade ao final do corpo da função.
     Local { decl_id: DeclId },
+    /// Variável de módulo (T126): `local nome: T = exp` no topo do arquivo.
+    /// Vive o programa inteiro, é privada ao módulo e quem a usa ganha o
+    /// efeito `estado` (`efeitos.rs`).
+    ModVar,
     /// Módulo trazido por `import` (T38). Não é um `Type` (decisão 7 da
     /// Fase 3): não pode ser anotação de variável nem alvo de atribuição —
     /// só existe para `data.f(...)`/`data.DataFrame` resolverem contra a
@@ -180,18 +212,22 @@ impl SymTab {
         self.by_name.get(name).and_then(|stack| stack.last())
     }
 
-    /// Todos os nomes visíveis agora — o topo da pilha de cada nome em
-    /// `by_name` já é, por construção, o símbolo do bloco mais interno que o
-    /// declara (shadowing), então isto é uma coleta linear no número de
-    /// nomes distintos em escopo, não uma soma sobre todos os blocos
-    /// abertos. Usado para o snapshot de escopo do autocomplete (T50):
-    /// `find_symbol` resolve *um* nome já sabido, isto aqui lista *todos*
-    /// para uma posição do cursor ainda sem nome nenhum.
-    fn visible_symbols(&self) -> HashMap<String, Symbol> {
-        self.by_name
-            .iter()
-            .filter_map(|(name, stack)| stack.last().map(|symbol| (name.clone(), symbol.clone())))
-            .collect()
+    /// Os nomes declarados nos blocos abertos, do mais interno para fora, e
+    /// sem os do topo do arquivo, que são os mesmos em todos: um snapshot
+    /// deles por bloco custaria mais que a checagem num módulo grande (T191).
+    /// O snapshot do arquivo (o último de [`CheckedProgram::scopes`]) os tem.
+    fn dos_blocos(&self) -> impl Iterator<Item = (&String, &Symbol)> {
+        let mut vistos = HashSet::new();
+        let nomes = self.blocks.iter().skip(1).rev().flat_map(|b| b.iter().rev());
+        nomes
+            .filter(move |nome| vistos.insert(*nome))
+            .filter_map(|nome| Some((nome, self.by_name.get(nome)?.last()?)))
+    }
+
+    /// Os nomes do topo do arquivo, na ordem em que entraram.
+    fn do_arquivo(&self) -> impl Iterator<Item = (&String, &Symbol)> {
+        let nomes = self.blocks.first().into_iter().flatten();
+        nomes.filter_map(|nome| Some((nome, self.by_name.get(nome)?.first()?)))
     }
 }
 
@@ -202,6 +238,30 @@ pub type TypedProgram = Vec<TypedTopLevel>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedTopLevel {
+    /// A tabela de rotas do programa (T129), já plana: uma entrada por
+    /// rota, com os prefixos somados e os controladores resolvidos.
+    Rotas {
+        loc: Loc,
+        rotas: Vec<RotaChecada>,
+        /// `erro -> f` (T166), se declarado.
+        pagina_de_erro: Option<PaginaDeErro>,
+        /// Os prefixos dos blocos de `rotas api` (T166): o caminho que não
+        /// existe debaixo deles responde o erro em JSON.
+        prefixos_api: Vec<String>,
+        /// `usuario -> f` (T172), se declarado.
+        usuario: Option<ProvedorDeUsuario>,
+    },
+    /// O bloco `tarefas` (T178), com as funções resolvidas.
+    Tarefas {
+        loc: Loc,
+        tarefas: Vec<TarefaChecada>,
+    },
+    /// Os metadados de um `modelo` (T148): tabela, colunas e relações. O
+    /// record do modelo é um `Record` à parte, que vem antes deste nó.
+    Modelo {
+        loc: Loc,
+        meta: MetaModelo,
+    },
     Func {
         loc: Loc,
         islocal: bool,
@@ -212,6 +272,9 @@ pub enum TypedTopLevel {
         /// `large_enum_variant`) — mesmo espírito do `Box` em
         /// `TypedStat::For.inc`.
         body: Box<TypedStat>,
+        /// Efeitos e ciclo de chamadas (T116), calculados por
+        /// [`crate::efeitos::inferir`] depois de todo o módulo checado.
+        inferido: Inferido,
     },
     /// Declaração de `record` (T25 — estrutural: T26 é quem passa a aceitar
     /// `record` na passada 1; até lá, `collect_signature` continua
@@ -220,6 +283,11 @@ pub enum TypedTopLevel {
         loc: Loc,
         name: String,
         fields: Vec<(String, Type)>,
+        /// Regras de validação de cada campo (T118), na ordem de `fields`.
+        regras: Vec<Vec<ast::Regra>>,
+        /// O record tem `validar()`: regra própria ou record validável
+        /// aninhado.
+        validavel: bool,
     },
     /// Declaração de `enum` (T76) — o análogo de [`TypedTopLevel::Record`]
     /// para os tipos soma. Carrega as variantes já com os tipos dos campos
@@ -231,6 +299,25 @@ pub enum TypedTopLevel {
         name: String,
         variants: Vec<(String, Vec<Type>)>,
     },
+    /// Método (`function Produto:total()`) ou função associada
+    /// (`function Produto.novo()`) de um record (T115).
+    ///
+    /// `params` **não** inclui o `self`: ele é implícito e só existe quando
+    /// `estatico` é `false`. O codegen o acrescenta na frente, como
+    /// `self_titan: &mut Produto` — composto por `&mut`, como qualquer outro
+    /// parâmetro composto (ADR 0007).
+    Method {
+        loc: Loc,
+        record: String,
+        name: String,
+        estatico: bool,
+        params: Vec<(String, Type)>,
+        rettypes: Vec<Type>,
+        body: Box<TypedStat>,
+        /// Efeitos e ciclo de chamadas (T116), calculados por
+        /// [`crate::efeitos::inferir`] depois de todo o módulo checado.
+        inferido: Inferido,
+    },
     /// `foreign function abs(n: integer): integer` (T73) — vira um bloco
     /// `unsafe extern "C"` no Rust gerado. Não tem corpo, e por isso não
     /// carrega `body` nem `islocal`: o símbolo vem do linker.
@@ -239,6 +326,14 @@ pub enum TypedTopLevel {
         name: String,
         params: Vec<(String, Type)>,
         rettypes: Vec<Type>,
+    },
+    /// Variável de módulo (T126): `local nome: T = exp` no topo. O valor
+    /// inicial não tem efeito nenhum (conferido em `efeitos::conferir`).
+    Var {
+        loc: Loc,
+        name: String,
+        ty: Type,
+        value: TypedExp,
     },
 }
 
@@ -402,6 +497,8 @@ pub enum TypedPattern {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedLValue {
     Name(String),
+    /// Atribuição a uma variável de módulo inteira (T126).
+    ModVar(String),
     Index {
         base: Box<TypedExp>,
         index: Box<TypedExp>,
@@ -530,6 +627,17 @@ pub enum Callee {
         module: String,
         name: String,
     },
+    /// `p.total()` ou `p:total()` com `p` de um record que declara
+    /// `function Produto:total()` (T115). O receptor vira o primeiro
+    /// argumento, por `&mut`, como em [`Callee::Method`].
+    RecordMethod {
+        recv: Box<TypedExp>,
+        record: String,
+        name: String,
+    },
+    /// `Produto.novo(...)` — função associada de record, sem receptor
+    /// (T115).
+    Static { record: String, name: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -538,8 +646,81 @@ pub enum TypedExpKind {
     Bool(bool),
     Integer(i64),
     Float(f64),
+    /// Um literal `decimal` (T146), no texto canônico (`"32.90"`: as casas
+    /// escritas ficam).
+    Decimal(String),
+    /// Um literal `data` (T147): os dias desde 1970-01-01, já conferidos.
+    Data(i64),
+    /// Um literal `data_hora` (T147): os milissegundos desde a época.
+    DataHora(i64),
+    /// A leitura do campo de relação de um modelo (T148): `exp` é o `Field`,
+    /// de tipo `Relacao`, e o valor só sai se a consulta carregou a relação.
+    LeRelacao {
+        exp: Box<TypedExp>,
+        modelo: String,
+        campo: String,
+    },
+    /// A relação ainda não carregada, no literal de um modelo (T148).
+    RelacaoVazia,
+    /// A consulta de um modelo, sem passos (T150): `Produto.onde(...)`
+    /// começa aqui.
+    ConsultaDe { modelo: String },
+    /// Um passo de consulta (`c.onde(...)`): outra consulta, sem banco.
+    PassoDeConsulta {
+        base: Box<TypedExp>,
+        passo: Box<PassoDeConsulta>,
+    },
+    /// O fim de uma consulta (`c.todos()`): vai ao banco.
+    FimDeConsulta {
+        base: Box<TypedExp>,
+        fim: Box<FimDeConsulta>,
+    },
+    /// `p:salvar()` ou `p:excluir()` (T151): vai ao banco. `alvo` é o
+    /// registro; no `salvar`, um lugar que muda (o `id`, o `automatico`).
+    MetodoDeRegistro {
+        alvo: Box<TypedExp>,
+        modelo: String,
+        metodo: MetodoDeRegistro,
+    },
+    /// `rota("produtos.mostra", p.id)` (T158): o caminho de uma rota pelo
+    /// nome. Os argumentos são os `{param}` do caminho, na ordem. O
+    /// `caminho` é preenchido pelo driver, que confere o uso contra as
+    /// rotas do módulo principal, checado por último.
+    Rota {
+        nome: String,
+        args: Vec<TypedExp>,
+        caminho: CaminhoDaRota,
+    },
+    /// `tarefa("avisa", p.id)` (T178): põe uma tarefa na fila do banco. O
+    /// driver confere o uso contra o bloco `tarefas`.
+    Tarefa {
+        nome: String,
+        args: Vec<TypedExp>,
+    },
+    /// `t("carrinho.itens", {n = total})` (T184): a mensagem no idioma da
+    /// requisição. O driver a põe na `celula`, uma por idioma.
+    Traducao {
+        chave: String,
+        valores: Vec<(String, TypedExp)>,
+        celula: CelulaDaTraducao,
+    },
+    /// Uma parte de um `<form acao>` de template (T163): `args[0]` é a
+    /// `acao` (o caminho) e, no `Valor`, `args[1]` é o `value` do autor.
+    /// `texto` é o valor literal da caixa ou da `<option>`. A `celula` é
+    /// preenchida pelo driver, como o caminho do `Rota`.
+    Formulario {
+        parte: ParteDoFormulario,
+        campo: String,
+        texto: String,
+        args: Vec<TypedExp>,
+        celula: CelulaDoFormulario,
+    },
     String(String),
     Var(String),
+    /// Leitura de uma variável de módulo (T126). Separada de `Var` porque
+    /// uma local pode ter o mesmo nome e escondê-la, e os dois backends a
+    /// emitem de outro jeito (`estado.nome` no Rust).
+    ModVar(String),
     Call {
         callee: Callee,
         args: Vec<TypedExp>,
@@ -647,6 +828,10 @@ pub enum CastKind {
     /// `float as integer` — **trunca** em direção a zero (`3.9` → `3`,
     /// `-3.9` → `-3`), não arredonda para baixo como o `//` da T61.
     FloatToInt,
+    /// `integer as decimal` (T146) — exato.
+    IntToDecimal,
+    /// `decimal as float` (T146) — o float mais próximo.
+    DecimalToFloat,
     /// `x as value` — empacota no `titan_runtime::Value` correspondente.
     ToValue,
     /// `v as T` com `v: value` — desempacota, abortando em tempo de execução
@@ -735,7 +920,10 @@ impl BinOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SymbolUse {
     pub use_loc: Loc,
+    /// [`SEM_DEFINICAO`] no que é da linguagem: `print`, `texto.maiusculas`.
     pub def_loc: Loc,
+    /// O módulo do programa em que a declaração está (T191); `None` neste.
+    pub modulo: Option<String>,
     pub name: String,
     pub type_name: String,
 }
@@ -756,8 +944,19 @@ pub struct ScopedSymbol {
     pub module: Option<String>,
 }
 
-/// Todos os símbolos visíveis num ponto do programa — snapshot tirado ao
-/// fechar cada bloco léxico (T50). Como `ast::Stat` não guarda a `Loc` de
+impl ScopedSymbol {
+    fn de((name, symbol): (&String, &Symbol)) -> ScopedSymbol {
+        let module = match &symbol.kind {
+            SymbolKind::Module { name } => Some(name.clone()),
+            _ => None,
+        };
+        ScopedSymbol { name: name.clone(), type_name: texto_do_tipo(&symbol.ty), module }
+    }
+}
+
+/// Os símbolos declarados nos blocos em volta de um ponto do programa —
+/// snapshot tirado ao fechar cada bloco léxico (T50); os do topo do arquivo
+/// estão no último snapshot, que é o dele. Como `ast::Stat` não guarda a `Loc` de
 /// fechamento do bloco, o intervalo é aproximado pela `Loc` de abertura
 /// (`start`) até a última `Loc` vista dentro dele (`end`); blocos aninhados
 /// produzem snapshots aninhados, e o autocomplete escolhe o de intervalo mais
@@ -787,6 +986,22 @@ pub struct CheckedProgram {
     /// tipo é o mesmo ([`CheckError`]) porque a *forma* do diagnóstico —
     /// mensagem em português mais posição — é a mesma.
     pub warnings: Vec<CheckError>,
+    /// Métodos e funções associadas dos records do programa (T115) — o que
+    /// o autocomplete oferece depois de `p.` e de `Produto.`.
+    pub metodos: MetodosDeRecord,
+    /// Os `rota(nome, ...)` do módulo (T158), que o driver confere depois
+    /// do módulo principal, onde as rotas são declaradas.
+    pub rotas_usadas: Vec<UsoDeRota>,
+    /// Os `tarefa(...)` do módulo (T178), idem.
+    pub tarefas_usadas: Vec<UsoDeTarefa>,
+    /// Os `t(...)` do módulo (T184), idem.
+    pub traducoes_usadas: Vec<UsoDeTraducao>,
+    /// Os provedores escritos em `oidc.inicia("nome", ...)` (T185), que o
+    /// driver confere contra o titan.toml.
+    pub provedores_usados: Vec<(Loc, String)>,
+    /// As partes dos `<form acao>` dos templates do módulo (T163), que o
+    /// driver confere junto.
+    pub formularios_usados: Vec<UsoDeFormulario>,
 }
 
 /// O que um módulo de usuário oferece a quem o importa (T81).
@@ -815,6 +1030,25 @@ pub struct CheckedProgram {
 /// que impede um módulo de alcançar o que o outro não exportou — a mesma
 /// disciplina de [`crate::capabilities::Capability`], que descreve uma
 /// capability sem carregar o crate dela.
+/// Um método ou função associada de record (T115), como a tabela do checker
+/// o guarda: a assinatura **sem** o `self`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Metodo {
+    pub params: Vec<Type>,
+    pub rettypes: Vec<Type>,
+    /// `true` para `function Produto.novo()` (sem `self`), `false` para
+    /// `function Produto:total()`.
+    pub estatico: bool,
+    pub def_loc: Loc,
+    /// Efeitos inferidos (T116). `NENHUM` até `efeitos::inferir` rodar no
+    /// fim da checagem do módulo — e é esse valor final que os importadores
+    /// leem dos exports.
+    pub efeitos: Efeitos,
+}
+
+/// Métodos por record: nome do record → nome do método → [`Metodo`].
+pub type MetodosDeRecord = HashMap<String, HashMap<String, Metodo>>;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModuloExportado {
     /// Funções não-locais: nome → [`Type::Function`].
@@ -826,6 +1060,33 @@ pub struct ModuloExportado {
     /// Nomes de `local function` — não chamáveis de fora, guardados só para
     /// a mensagem de erro.
     pub locais: HashSet<String>,
+    /// Métodos e funções associadas dos records do módulo (T115). Vão junto
+    /// com o record: quem recebe um `Produto` de outro módulo chama
+    /// `p.total()` como se o record fosse local.
+    pub metodos: MetodosDeRecord,
+    /// Efeitos de cada função exportada (T116), pelo nome — os dos métodos
+    /// ficam em [`Metodo::efeitos`], dentro de `metodos`.
+    pub efeitos: HashMap<String, Efeitos>,
+    /// Regras de validação dos records exportados (T118): o importador
+    /// precisa do `padrao` para preencher um literal de record.
+    pub regras: HashMap<String, Vec<Vec<ast::Regra>>>,
+    /// Os nomes dos parâmetros de cada função exportada (T129): o
+    /// `{id}` de uma rota casa pelo nome com o parâmetro do controlador.
+    pub parametros: HashMap<String, Vec<String>>,
+    /// Os modelos do módulo (T148): o importador precisa deles para a
+    /// relação, o literal e o `privado`.
+    pub modelos: HashMap<String, MetaModelo>,
+    /// Onde cada nome foi declarado (T191), para o ir para a definição.
+    pub onde: Posicoes,
+}
+
+/// As posições das declarações de um módulo.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Posicoes {
+    /// Funções, records, enums, modelos e componentes.
+    pub nomes: HashMap<String, Loc>,
+    /// Os campos, por record e campo.
+    pub campos: HashMap<(String, String), Loc>,
 }
 
 impl ModuloExportado {
@@ -943,6 +1204,14 @@ struct Checker {
     /// hoje — só primitivas e compostos estruturais são resolvidos em
     /// `resolve_type`.
     records: HashMap<String, Type>,
+    /// Os metadados dos modelos deste módulo (T148), por nome do record.
+    modelos: HashMap<String, MetaModelo>,
+    /// Os nomes dos `modelo` deste módulo, antes de os metadados existirem.
+    modelos_declarados: HashSet<String>,
+    /// O componente cujas funções ou cujo template estão sendo checados
+    /// (T148): ler um campo `privado` ali é erro, porque o navegador não o
+    /// teria.
+    em_componente: Option<String>,
     /// Módulos importados (`import data`, T38), no molde de `records`:
     /// **nome local** → entrada da tabela de capabilities
     /// (`capabilities.rs`, T37), consultada por `resolve_type`
@@ -961,10 +1230,20 @@ struct Checker {
     /// mantém o comportamento da T80 intacto: sem nenhuma entrada aqui, todo
     /// `import` que não é capability volta a cair na mensagem de sempre.
     exports: Exportacoes,
+    /// Efeitos das funções deste módulo (T116), preenchidos no fim de `run`.
+    efeitos_funcs: HashMap<String, Efeitos>,
+    /// Regras de validação como escritas (T118), por record.
+    regras_brutas: HashMap<String, Vec<Vec<ast::Regra>>>,
+    /// Regras conferidas contra os tipos, por record e na ordem dos campos.
+    regras: HashMap<String, Vec<Vec<ast::Regra>>>,
+    /// Records deste módulo com `validar()` (regra própria ou aninhada).
+    validaveis: HashSet<String>,
     /// Se este é o módulo **principal** do programa (T81) — o único de quem
     /// se exige uma `main`. Um módulo importado não tem ponto de entrada, e
     /// cobrá-la dele seria cobrar uma função que nunca seria chamada.
     principal: bool,
+    /// Se é um módulo de `testes/` (T188).
+    de_teste: bool,
     /// Índice colateral de usos resolvidos, para hover e go-to-definition
     /// (T49) — ver [`SymbolUse`].
     uses: Vec<SymbolUse>,
@@ -1019,13 +1298,31 @@ struct Checker {
     /// conjunto carrega até `resolve_callee`, que o converte em
     /// [`Callee::Foreign`].
     foreigns: HashSet<String>,
+    /// Métodos e funções associadas dos records **deste** módulo (T115),
+    /// preenchidos na passada 1. Os de records importados vêm de
+    /// `exports` — ver [`Checker::metodo_de`].
+    metodos: MetodosDeRecord,
+    /// As variáveis de módulo já tipadas (T126), na ordem do fonte. São
+    /// checadas depois das assinaturas (o valor inicial pode chamar uma
+    /// função declarada adiante) e antes dos corpos (que as leem).
+    vars_modulo: Vec<TypedTopLevel>,
+    /// `true` enquanto o valor inicial de uma variável de módulo é checado:
+    /// ali não se lê outra variável de módulo.
+    em_inicializador: bool,
+    /// Os `rota(nome, ...)` do módulo (T158).
+    rotas_usadas: Vec<UsoDeRota>,
+    tarefas_usadas: Vec<UsoDeTarefa>,
+    traducoes_usadas: Vec<UsoDeTraducao>,
+    provedores_usados: Vec<(Loc, String)>,
+    /// As partes dos `<form acao>` (T163).
+    formularios_usados: Vec<UsoDeFormulario>,
 }
 
 /// Loc sentinela para símbolos sem declaração em arquivo Titan (builtins da
 /// stdlib, módulos `import`ados): não há para onde saltar no fonte do
 /// usuário, então go-to-definition sobre eles é ignorado pelo LSP em vez de
 /// apontar para um local sem sentido.
-const NO_DEF_LOC: Loc = Loc { line: 0, col: 0 };
+pub const SEM_DEFINICAO: Loc = Loc { line: 0, col: 0 };
 
 impl Checker {
     fn new() -> Self {
@@ -1036,11 +1333,11 @@ impl Checker {
             st.add_symbol(
                 b.titan_name,
                 Type::Function {
-                    params: b.params.to_vec(),
+                    params: (b.params)(),
                     rettypes: vec![b.rettype.clone()],
                 },
                 SymbolKind::Global,
-                NO_DEF_LOC,
+                SEM_DEFINICAO,
             );
         }
         Checker {
@@ -1050,19 +1347,35 @@ impl Checker {
             next_decl_id: 0,
             assigned: HashSet::new(),
             records: HashMap::new(),
+            modelos: HashMap::new(),
+            modelos_declarados: HashSet::new(),
+            em_componente: None,
             enums: HashMap::new(),
             variant_owner: HashMap::new(),
             enum_def_locs: HashMap::new(),
             modules: HashMap::new(),
             exports: Exportacoes::new(),
+            efeitos_funcs: HashMap::new(),
+            regras_brutas: HashMap::new(),
+            regras: HashMap::new(),
+            validaveis: HashSet::new(),
             principal: true,
+            de_teste: false,
             foreigns: HashSet::new(),
+            metodos: MetodosDeRecord::new(),
             uses: Vec::new(),
             scopes: Vec::new(),
             last_loc: Loc { line: 0, col: 0 },
             record_def_locs: HashMap::new(),
             field_def_locs: HashMap::new(),
             loop_depth: 0,
+            vars_modulo: Vec::new(),
+            rotas_usadas: Vec::new(),
+            tarefas_usadas: Vec::new(),
+            traducoes_usadas: Vec::new(),
+            provedores_usados: Vec::new(),
+            formularios_usados: Vec::new(),
+            em_inicializador: false,
         }
     }
 
@@ -1079,19 +1392,7 @@ impl Checker {
     /// estavam visíveis dentro dele (T50) — chamado em todo `close_block`
     /// exceto o do escopo global (sem `open_block` correspondente).
     fn close_scope(&mut self, start: Loc) {
-        let symbols = self
-            .st
-            .visible_symbols()
-            .into_iter()
-            .map(|(name, symbol)| ScopedSymbol {
-                module: match &symbol.kind {
-                    SymbolKind::Module { name } => Some(name.clone()),
-                    _ => None,
-                },
-                type_name: type_name(&symbol.ty),
-                name,
-            })
-            .collect();
+        let symbols = self.st.dos_blocos().map(ScopedSymbol::de).collect();
         let end = self.last_loc;
         self.st.close_block();
         self.scopes.push(ScopeSnapshot { start, end, symbols });
@@ -1101,15 +1402,74 @@ impl Checker {
     /// vira `TypedExpKind::Var`/`Callee`/`Field`, sempre com a `Loc` de
     /// declaração já em mãos.
     fn record_use(&mut self, use_loc: Loc, def_loc: Loc, name: &str, ty: &Type) {
-        if def_loc == NO_DEF_LOC {
-            return;
+        self.registra_uso(use_loc, (None, def_loc), name, texto_do_tipo(ty));
+    }
+
+    fn registra_uso(&mut self, use_loc: Loc, (modulo, def_loc): (Option<String>, Loc), name: &str, type_name: String) {
+        // O que o compilador escreve (os templates, a tabela de rotas) não
+        // está no fonte.
+        if !name.starts_with("titan_") {
+            self.uses.push(SymbolUse { use_loc, def_loc, modulo, name: name.to_string(), type_name });
         }
-        self.uses.push(SymbolUse {
-            use_loc,
-            def_loc,
-            name: name.to_string(),
-            type_name: type_name(ty),
-        });
+    }
+
+    /// O uso de um nome de outro módulo do programa (T191).
+    fn usa_de_fora(&mut self, use_loc: Loc, modulo: &str, name: &str, ty: &Type) {
+        if let Some(&onde) = self.exports.get(modulo).and_then(|e| e.onde.nomes.get(name)) {
+            self.registra_uso(use_loc, (Some(modulo.to_string()), onde), name, texto_do_tipo(ty));
+        }
+    }
+
+    /// O uso do nome de um módulo, em `modulo.x` (T191).
+    fn usa_modulo(&mut self, use_loc: Loc, local: &str) {
+        match self.modules.get(local) {
+            Some(ModuleRef::Usuario(real)) => {
+                let real = real.clone();
+                self.registra_uso(use_loc, (Some(real), Loc { line: 1, col: 1 }), local, "módulo".to_string());
+            }
+            Some(ModuleRef::Capability(_)) => {
+                self.registra_uso(use_loc, (None, SEM_DEFINICAO), local, "capability".to_string());
+            }
+            None => {}
+        }
+    }
+
+    /// Onde o tipo `nome` foi declarado: aqui, ou num dos importados.
+    fn onde_do_tipo(&self, nome: &str) -> Option<(Option<String>, Loc)> {
+        if let Some(&aqui) = self.record_def_locs.get(nome).or_else(|| self.enum_def_locs.get(nome)) {
+            return Some((None, aqui));
+        }
+        self.exports
+            .iter()
+            .find(|(_, e)| e.tipo(nome).is_some())
+            .and_then(|(m, e)| Some((Some(m.clone()), *e.onde.nomes.get(nome)?)))
+    }
+
+    /// Onde o campo `campo` do record `record` foi declarado.
+    fn onde_do_campo(&self, record: &str, campo: &str) -> Option<(Option<String>, Loc)> {
+        let chave = (record.to_string(), campo.to_string());
+        if let Some(&aqui) = self.field_def_locs.get(&chave) {
+            return Some((None, aqui));
+        }
+        self.exports.iter().find_map(|(m, e)| Some((Some(m.clone()), *e.onde.campos.get(&chave)?)))
+    }
+
+    /// O uso de um método ou de uma função associada do `record`.
+    fn usa_metodo(&mut self, use_loc: Loc, record: &str, name: &str, metodo: &Metodo) {
+        let assinatura = Type::Function { params: metodo.params.clone(), rettypes: metodo.rettypes.clone() };
+        let onde = (self.modulo_do_metodo(record, name), metodo.def_loc);
+        self.registra_uso(use_loc, onde, name, texto_do_tipo(&assinatura));
+    }
+
+    /// O módulo de fora que declara o método, ou `None` se é deste.
+    fn modulo_do_metodo(&self, record: &str, name: &str) -> Option<String> {
+        if self.metodos.get(record).is_some_and(|ms| ms.contains_key(name)) {
+            return None;
+        }
+        self.exports
+            .iter()
+            .find(|(_, e)| e.metodos.get(record).is_some_and(|ms| ms.contains_key(name)))
+            .map(|(m, _)| m.clone())
     }
 
     fn error(&mut self, loc: Loc, message: impl Into<String>) {
@@ -1192,9 +1552,16 @@ impl Checker {
     fn collect_record_names(&mut self, program: &Program) -> HashMap<String, Vec<ast::Decl>> {
         let mut raw: HashMap<String, Vec<ast::Decl>> = HashMap::new();
         for node in program {
-            let TopLevel::TopLevelRecord { loc, name, fields } = node else {
+            let TopLevel::TopLevelRecord {
+                loc,
+                name,
+                fields,
+                regras,
+            } = node
+            else {
                 continue;
             };
+            self.regras_brutas.insert(name.clone(), regras.clone());
             // `self.enums` já está preenchido com os nomes (T76):
             // `record`/`enum` disputam o mesmo espaço de nomes de tipo.
             if raw.contains_key(name) || self.enums.contains_key(name) {
@@ -1208,6 +1575,10 @@ impl Checker {
                         "'{name}' é um nome reservado do Rust; escolha outro nome de record."
                     ),
                 );
+                continue;
+            }
+            if TIPOS_DA_LINGUAGEM.contains(&name.as_str()) {
+                self.error(*loc, nome_de_tipo_da_linguagem(name, "record"));
                 continue;
             }
             let mut seen = HashSet::new();
@@ -1400,6 +1771,105 @@ impl Checker {
         // Campos das variantes por último (T76): agora `self.records` está
         // completo, então uma variante que carrega um record resolve.
         self.resolve_enum_fields(raw_enums);
+
+        // Regras de validação (T118): só com os tipos dos campos resolvidos.
+        self.conferir_regras();
+    }
+
+    /// Confere as regras de cada campo contra o tipo dele (T118), guarda as
+    /// válidas em `self.regras`, decide quais records têm `validar()` —
+    /// regra própria ou record validável aninhado, deste módulo ou de outro
+    /// — e registra o método.
+    fn conferir_regras(&mut self) {
+        let mut nomes: Vec<String> = self.regras_brutas.keys().cloned().collect();
+        nomes.sort();
+        for nome in &nomes {
+            let Some(Type::Record { fields, .. }) = self.records.get(nome).cloned() else {
+                continue;
+            };
+            let brutas = self.regras_brutas[nome].clone();
+            let mut tipadas = Vec::with_capacity(fields.len());
+            for ((campo, ty), regras) in fields.iter().zip(&brutas) {
+                let erros = crate::regras::conferir(nome, campo, ty, regras);
+                if erros.is_empty() {
+                    tipadas.push(regras.clone());
+                } else {
+                    for (loc, msg) in erros {
+                        self.error(loc, msg);
+                    }
+                    tipadas.push(Vec::new());
+                }
+            }
+            self.regras.insert(nome.clone(), tipadas);
+        }
+
+        // Validável: ponto fixo sobre "tem regra própria ou alcança um
+        // record validável".
+        loop {
+            let mut mudou = false;
+            for nome in &nomes {
+                if self.validaveis.contains(nome) {
+                    continue;
+                }
+                let Some(Type::Record { fields, .. }) = self.records.get(nome) else {
+                    continue;
+                };
+                let propria = self
+                    .regras
+                    .get(nome)
+                    .is_some_and(|rs| rs.iter().any(|r| crate::regras::valida_algo(r)));
+                let mut alcancados = Vec::new();
+                for (_, ty) in fields {
+                    crate::regras::records_alcancados(ty, &mut alcancados);
+                }
+                let aninhada = alcancados.iter().any(|r| {
+                    self.validaveis.contains(r)
+                        || (!self.records.contains_key(r)
+                            && self
+                                .exports
+                                .values()
+                                .any(|m| m.metodos.get(r).is_some_and(|ms| ms.contains_key("validar"))))
+                });
+                if propria || aninhada {
+                    self.validaveis.insert(nome.clone());
+                    mudou = true;
+                }
+            }
+            if !mudou {
+                break;
+            }
+        }
+
+        let erros_ty = Type::Map {
+            keys: Box::new(Type::String),
+            values: Box::new(Type::String),
+        };
+        for nome in nomes.iter().filter(|n| self.validaveis.contains(*n)) {
+            let def_loc = self
+                .record_def_locs
+                .get(nome)
+                .copied()
+                .unwrap_or(Loc { line: 1, col: 1 });
+            self.metodos.entry(nome.clone()).or_default().insert(
+                "validar".to_string(),
+                Metodo {
+                    params: Vec::new(),
+                    rettypes: vec![erros_ty.clone()],
+                    estatico: false,
+                    def_loc,
+                    efeitos: Efeitos::NENHUM,
+                },
+            );
+        }
+    }
+
+    /// As regras (já conferidas) de um record deste módulo ou de um
+    /// importado (T118), na ordem dos campos.
+    fn regras_do_record(&self, name: &str) -> Option<Vec<Vec<ast::Regra>>> {
+        self.regras
+            .get(name)
+            .cloned()
+            .or_else(|| self.exports.values().find_map(|m| m.regras.get(name).cloned()))
     }
 
     /// Registra o nome de cada `enum` e os campos **brutos** de suas
@@ -1436,6 +1906,10 @@ impl Checker {
                     *loc,
                     format!("'{name}' é um nome reservado do Rust; escolha outro nome de enum."),
                 );
+                continue;
+            }
+            if TIPOS_DA_LINGUAGEM.contains(&name.as_str()) {
+                self.error(*loc, nome_de_tipo_da_linguagem(name, "enum"));
                 continue;
             }
             let mut ok = true;
@@ -1501,7 +1975,16 @@ impl Checker {
     /// Roda **depois** dos records, e só então, porque uma variante pode
     /// carregar um record (`No(Ponto)`) — e um record pode carregar um enum,
     /// que os placeholders já cobriram.
+    ///
+    /// Os tipos definitivos só entram em `self.enums` no fim: dentro de uma
+    /// variante, um enum é sempre o placeholder, com o nome e sem as
+    /// variantes (quem precisa delas as busca pelo nome, em
+    /// [`Checker::enum_declarado`]). Publicar cada um assim que resolvido
+    /// embutia nele a expansão dos anteriores, que por sua vez embutia a
+    /// dos anteriores a eles: com uma dúzia de enums que se citam, como os
+    /// da AST do selfhost, o tipo tinha milhões de nós, copiados a cada uso.
     fn resolve_enum_fields(&mut self, raw: Vec<(String, Vec<ast::Variant>)>) {
+        let mut resolvidos = Vec::with_capacity(raw.len());
         for (name, variants) in raw {
             let mut typed_variants = Vec::with_capacity(variants.len());
             let mut ok = true;
@@ -1525,7 +2008,7 @@ impl Checker {
                 if let Some(&def_loc) = self.enum_def_locs.get(&name) {
                     self.record_use(def_loc, def_loc, &name, &enum_ty);
                 }
-                self.enums.insert(name.clone(), enum_ty);
+                resolvidos.push((name, enum_ty));
             } else {
                 // Mesma disciplina do record: nada de tipo fantasma de
                 // variantes vazias sobrando para o resto do checker.
@@ -1535,6 +2018,7 @@ impl Checker {
                 }
             }
         }
+        self.enums.extend(resolvidos);
     }
 
     /// Ordem pós-ordem de uma DFS sobre o grafo de dependência de records —
@@ -1547,19 +2031,48 @@ impl Checker {
             }
             if let Some(fields) = raw.get(name) {
                 for field in fields {
-                    if let Some(ast::Type::TypeName { name: dep, .. }) = &field.r#type
-                        && raw.contains_key(dep)
-                    {
-                        visit(dep, raw, visited, order);
+                    let mut deps = Vec::new();
+                    if let Some(ty) = &field.r#type {
+                        nomes_no_tipo(ty, &mut deps);
+                    }
+                    for dep in deps {
+                        if raw.contains_key(&dep) {
+                            visit(&dep, raw, visited, order);
+                        }
                     }
                 }
             }
             order.push(name.to_string());
         }
 
+        // Os nomes que um tipo anotado alcança — também **dentro** de
+        // composto (`{Item}`, `{string: Item}`, `Item?`). Até a T117 só o
+        // campo `Item` direto contava, e `itens: {Item}` podia ser resolvido
+        // antes de `Item`, ficando com o placeholder sem campos — conforme a
+        // ordem de um `HashMap`.
+        fn nomes_no_tipo(ty: &ast::Type, out: &mut Vec<String>) {
+            match ty {
+                ast::Type::TypeName { name, .. } => out.push(name.clone()),
+                ast::Type::TypeArray { subtype, .. } => nomes_no_tipo(subtype, out),
+                ast::Type::TypeOption { basetype, .. } => nomes_no_tipo(basetype, out),
+                ast::Type::TypeMap {
+                    keystype,
+                    valuestype,
+                    ..
+                } => {
+                    nomes_no_tipo(keystype, out);
+                    nomes_no_tipo(valuestype, out);
+                }
+                _ => {}
+            }
+        }
+
         let mut visited = HashSet::new();
         let mut order = Vec::with_capacity(raw.len());
-        for name in raw.keys() {
+        // Ordem determinística: a de um `HashMap` mudaria a cada execução.
+        let mut nomes: Vec<&String> = raw.keys().collect();
+        nomes.sort();
+        for name in nomes {
             visit(name, raw, &mut visited, &mut order);
         }
         order
@@ -1610,12 +2123,15 @@ impl Checker {
                 // não só sobre as chamadas.
                 self.record_use(*loc, *loc, name, &fn_ty);
             }
-            TopLevel::TopLevelVar { loc, .. } => {
-                self.error(
-                    *loc,
-                    "declaração de variável no nível de topo não é suportada nesta fase.",
-                );
-            }
+            // Coletada à parte, por `collect_module_var`, depois de todas
+            // as assinaturas (T126).
+            TopLevel::TopLevelVar { .. } => {}
+            // `rotas` (T128) não declara nome: é checada depois das
+            // assinaturas, quando os controladores já são conhecidos (T129).
+            TopLevel::TopLevelRotas(_)
+            | TopLevel::TopLevelTarefas(_)
+            | TopLevel::TopLevelComponente(_)
+            | TopLevel::TopLevelModelo(_) => {}
             // Já processado por `collect_records`, que roda antes (T29 —
             // duas sub-passadas: records primeiro, funções depois).
             TopLevel::TopLevelRecord { .. } => {}
@@ -1650,6 +2166,15 @@ impl Checker {
                     self.error(*loc, format!("'{localname}' já foi declarado antes."));
                     return;
                 }
+                if modname == crate::capabilities::TESTE && !self.de_teste {
+                    self.error(
+                        *loc,
+                        "a capability 'teste' é dos testes: só um módulo da pasta testes/ a importa, e \
+                         `titan testar` o roda."
+                            .to_string(),
+                    );
+                    return;
+                }
                 let referencia = match crate::capabilities::lookup_module(modname) {
                     Some(capability) => Some(ModuleRef::Capability(capability)),
                     None if self.exports.contains_key(modname) => {
@@ -1666,7 +2191,7 @@ impl Checker {
                             SymbolKind::Module {
                                 name: modname.clone(),
                             },
-                            NO_DEF_LOC,
+                            SEM_DEFINICAO,
                         );
                     }
                     None => self.error(*loc, self.erro_de_import_desconhecido(modname)),
@@ -1743,9 +2268,164 @@ impl Checker {
                 self.foreigns.insert(name.clone());
                 self.record_use(*loc, *loc, name, &fn_ty);
             }
-            TopLevel::TopLevelMethod { loc, .. } | TopLevel::TopLevelStatic { loc, .. } => {
-                self.error(*loc, "métodos não são suportados nesta fase.");
+            TopLevel::TopLevelMethod {
+                loc,
+                class,
+                name,
+                params,
+                rettypes,
+                ..
+            } => self.collect_metodo(*loc, class, name, params, rettypes, false),
+            TopLevel::TopLevelStatic {
+                loc,
+                class,
+                name,
+                params,
+                rettypes,
+                ..
+            } => self.collect_metodo(*loc, class, name, params, rettypes, true),
+        }
+    }
+
+    /// Passada 1 de um método ou função associada de record (T115).
+    ///
+    /// O record tem de ser **deste** módulo: espalhar os métodos de um tipo
+    /// por vários módulos faria a lista do que `Produto` sabe fazer depender
+    /// de quais módulos alguém importou. Pela mesma razão não há método em
+    /// `enum` nem em tipo opaco de capability — o opaco já tem os dele, na
+    /// tabela da capability.
+    fn collect_metodo(
+        &mut self,
+        loc: Loc,
+        class: &str,
+        name: &str,
+        params: &[ast::Decl],
+        rettypes: &[ast::Type],
+        estatico: bool,
+    ) {
+        let forma = if estatico { "." } else { ":" };
+        let Some(Type::Record { fields, .. }) = self.records.get(class).cloned() else {
+            let mensagem = if self.enums.contains_key(class) {
+                format!(
+                    "'{class}' é um enum: só record tem métodos nesta fase \
+                     ('function {class}{forma}{name}')."
+                )
+            } else if self.exports.values().any(|m| m.records.contains_key(class)) {
+                format!(
+                    "o record '{class}' é de outro módulo: declare \
+                     'function {class}{forma}{name}' no módulo que declara '{class}'."
+                )
+            } else {
+                format!("record '{class}' não foi declarado neste módulo.")
+            };
+            self.error(loc, mensagem);
+            return;
+        };
+        if fields.iter().any(|(campo, _)| campo == name) {
+            self.error(
+                loc,
+                format!(
+                    "'{class}' já tem um campo '{name}': um método não pode ter o \
+                     mesmo nome de um campo."
+                ),
+            );
+            return;
+        }
+        if name == "validar" && self.validaveis.contains(class) {
+            self.error(
+                loc,
+                format!(
+                    "o record '{class}' tem regras de validação, e 'validar' é gerado pelo \
+                     compilador; dê outro nome ao método."
+                ),
+            );
+            return;
+        }
+        if self
+            .metodos
+            .get(class)
+            .is_some_and(|ms| ms.contains_key(name))
+        {
+            self.error(
+                loc,
+                format!("'{class}' já tem um método '{name}' declarado antes."),
+            );
+            return;
+        }
+        if let Some(p) = params.iter().find(|p| p.name == "self") {
+            self.error(
+                p.loc,
+                "'self' é o nome do receptor de um método e não pode ser \
+                 declarado como parâmetro.",
+            );
+            return;
+        }
+        let Some(param_types) = self.resolve_param_types(params) else {
+            return;
+        };
+        let Some(ret_types) = self.resolve_types(rettypes) else {
+            return;
+        };
+        let fn_ty = Type::Function {
+            params: param_types.clone(),
+            rettypes: ret_types.clone(),
+        };
+        self.metodos.entry(class.to_string()).or_default().insert(
+            name.to_string(),
+            Metodo {
+                params: param_types,
+                rettypes: ret_types,
+                estatico,
+                def_loc: loc,
+                efeitos: Efeitos::NENHUM,
+            },
+        );
+        self.record_use(loc, loc, name, &fn_ty);
+    }
+
+    /// O método `name` do record `record`, deste módulo ou de um importado
+    /// (T115). Records são nominais pelo nome nu (limite já registrado em
+    /// [`ModuloExportado`]), então a busca nos importados também é pelo nome.
+    fn metodo_de(&self, record: &str, name: &str) -> Option<Metodo> {
+        if let Some(m) = self.metodos.get(record).and_then(|ms| ms.get(name)) {
+            return Some(m.clone());
+        }
+        self.exports
+            .values()
+            .find_map(|exp| exp.metodos.get(record).and_then(|ms| ms.get(name)))
+            .cloned()
+    }
+
+    /// Se `exp` designa um **record** em posição de base de chamada —
+    /// `Produto` em `Produto.novo(...)`, ou `modelos.Produto` em
+    /// `modelos.Produto.novo(...)` —, devolve o nome do record (T115).
+    ///
+    /// Um nome em escopo vence: com `local Produto = ...` (um valor), o
+    /// `Produto.x(...)` que se segue é chamada de método sobre o valor, como
+    /// sempre foi, e não sobre o tipo.
+    fn base_de_record(&self, exp: &Exp) -> Option<String> {
+        let Exp::ExpVar { var, .. } = exp else {
+            return None;
+        };
+        match var.as_ref() {
+            Var::VarName { name, .. } => {
+                if self.st.find_symbol(name).is_some() {
+                    return None;
+                }
+                self.records.contains_key(name).then(|| name.clone())
             }
+            Var::VarDot { exp: base, name, .. } => {
+                let modulo = self.dot_base_module(base)?;
+                let ModuleRef::Usuario(real) = self.modules.get(&modulo)? else {
+                    return None;
+                };
+                self.exports
+                    .get(real)?
+                    .records
+                    .contains_key(name)
+                    .then(|| name.clone())
+            }
+            Var::VarBracket { .. } => None,
         }
     }
 
@@ -1853,6 +2533,10 @@ impl Checker {
                 );
                 None
             }
+            // Só a expansão do `modelo` (T148) escreve este tipo.
+            ast::Type::TypeRelacao { basetype, .. } => Some(Type::Relacao {
+                base: Box::new(self.resolve_type(basetype)?),
+            }),
             // `T?` (T68) — o tipo que o ADR 0008 adiou desde a Fase 2.
             //
             // Duas bases não fazem sentido e saem aqui, cada uma com sua
@@ -1902,6 +2586,15 @@ impl Checker {
                     }
                     return Some(ty);
                 }
+                // Os tipos da linguagem que não são palavra reservada
+                // (T146): um nome de tipo comum, que nenhum record ou enum
+                // pode tomar (`TIPOS_DA_LINGUAGEM`).
+                match name.as_str() {
+                    "decimal" => return Some(Type::Decimal),
+                    "data" => return Some(Type::Data),
+                    "data_hora" => return Some(Type::DataHora),
+                    _ => {}
+                }
                 self.error(*loc, format!("tipo '{name}' desconhecido."));
                 None
             }
@@ -1910,18 +2603,24 @@ impl Checker {
             // real do módulo, que é o que o codegen resolve contra
             // `capabilities::lookup_module`.
             ast::Type::TypeQualName { loc, module, name } => {
+                self.usa_modulo(*loc, module);
                 let Some(referencia) = self.modules.get(module).cloned() else {
                     self.error(*loc, format!("módulo '{module}' não foi importado."));
                     return None;
                 };
                 match referencia {
-                    ModuleRef::Capability(capability) => match capability.find_opaque(name) {
-                        Some(opaque) => Some(Type::Opaque {
+                    ModuleRef::Capability(capability) => match (
+                        capability.find_opaque(name),
+                        capability.records().find(|r| r.titan_name == name),
+                    ) {
+                        (Some(opaque), _) => Some(Type::Opaque {
                             module: capability.titan_name.to_string(),
                             name: name.clone(),
                             rust_path: opaque.rust_path.to_string(),
                         }),
-                        None => {
+                        // T177: `m: email.Mensagem`.
+                        (None, Some(record)) => Some(record.tipo()),
+                        (None, None) => {
                             self.error(
                                 *loc,
                                 format!("o módulo '{module}' não tem o tipo '{name}'."),
@@ -1940,7 +2639,10 @@ impl Checker {
                             .get(&nome_do_modulo)
                             .expect("ModuleRef::Usuario só nasce de um módulo exportado");
                         match exportado.tipo(name).cloned() {
-                            Some(ty) => Some(ty),
+                            Some(ty) => {
+                                self.usa_de_fora(depois_do_ponto(*loc, module), &nome_do_modulo, name, &ty);
+                                Some(ty)
+                            }
                             None => {
                                 let mensagem = erro_de_membro(exportado, module, name);
                                 self.error(*loc, mensagem);
@@ -1963,8 +2665,85 @@ impl Checker {
     /// uma função comum, sem nada de especial, e o shim de entrada (T82)
     /// chama a do principal. Recusá-la seria reservar um nome que o Titan
     /// não reserva.
+    /// `local nome: T = exp` no topo do arquivo (T126). O valor inicial é
+    /// tipado como o de uma declaração de local (com a mesma inferência e
+    /// as mesmas mensagens), e o nome entra como variável de módulo.
+    fn collect_module_var(&mut self, node: &TopLevel) {
+        let TopLevel::TopLevelVar {
+            loc, decl, value, ..
+        } = node
+        else {
+            return;
+        };
+        if self.st.find_symbol(&decl.name).is_some() {
+            self.error(decl.loc, format!("'{}' já foi declarado antes.", decl.name));
+            return;
+        }
+        let stat = Stat::StatDecl {
+            loc: *loc,
+            decls: vec![decl.clone()],
+            exps: vec![value.clone()],
+        };
+        self.em_inicializador = true;
+        let typed = self.check_stat(&stat, &[]);
+        self.em_inicializador = false;
+        let Some(TypedStat::Decl {
+            name, ty, value, ..
+        }) = typed
+        else {
+            // Valor inicial com erro: o nome ainda entra, com o tipo escrito,
+            // para que os usos não repitam o erro como "não foi declarado".
+            // O tipo já foi resolvido (e o erro dele, se havia, já saiu).
+            let ja_relatados = self.errors.len();
+            let ty = decl.r#type.as_ref().and_then(|t| self.resolve_type(t));
+            self.errors.truncate(ja_relatados);
+            if let Some(ty) = ty {
+                self.st.add_symbol(&decl.name, ty, SymbolKind::ModVar, decl.loc);
+            }
+            return;
+        };
+        // `check_stat` registrou o nome como local do bloco global.
+        if let Some(simbolo) = self
+            .st
+            .by_name
+            .get_mut(&name)
+            .and_then(|pilha| pilha.last_mut())
+        {
+            simbolo.kind = SymbolKind::ModVar;
+        }
+        if let Some(motivo) = fora_do_estado(&ty) {
+            self.error(
+                decl.loc,
+                format!("a variável de módulo '{name}' não pode guardar {motivo}."),
+            );
+            return;
+        }
+        self.vars_modulo.push(TypedTopLevel::Var {
+            loc: *loc,
+            name,
+            ty,
+            value,
+        });
+    }
+
     fn check_has_main(&mut self, program: &Program) {
         if !self.principal {
+            return;
+        }
+        // Um programa com `rotas` (T129) é um servidor: o ponto de entrada é
+        // gerado, e uma `main` escrita à mão nunca rodaria.
+        if rotas::tem_rotas(program) {
+            for node in program {
+                if let TopLevel::TopLevelFunc { name, loc, .. } = node
+                    && name == "main"
+                {
+                    self.error(
+                        *loc,
+                        "um programa com 'rotas' não declara 'main': o servidor gerado é o \
+                         ponto de entrada.",
+                    );
+                }
+            }
             return;
         }
         let has_valid_main = program.iter().any(|node| match node {
@@ -2060,6 +2839,8 @@ impl Checker {
                     params: named_params,
                     rettypes: ret_types,
                     body: Box::new(body),
+                    // Preenchido por `efeitos::inferir`, no fim de `run`.
+                    inferido: Inferido::default(),
                 })
             }
             TopLevel::TopLevelRecord { loc, name, .. } => {
@@ -2070,10 +2851,17 @@ impl Checker {
                 let Some(Type::Record { fields, .. }) = self.records.get(name).cloned() else {
                     return None;
                 };
+                let regras = self
+                    .regras
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| vec![Vec::new(); fields.len()]);
                 Some(TypedTopLevel::Record {
                     loc: *loc,
                     name: name.clone(),
                     fields,
+                    regras,
+                    validavel: self.validaveis.contains(name),
                 })
             }
             // `enum` (T76): mesma estrutura do braço de `TopLevelRecord`
@@ -2122,9 +2910,98 @@ impl Checker {
                     rettypes: ret_types,
                 })
             }
+            TopLevel::TopLevelMethod {
+                loc,
+                class,
+                name,
+                params,
+                block,
+                ..
+            } => self.check_metodo(*loc, class, name, params, block, false),
+            TopLevel::TopLevelStatic {
+                loc,
+                class,
+                name,
+                params,
+                block,
+                ..
+            } => self.check_metodo(*loc, class, name, params, block, true),
+            TopLevel::TopLevelVar { decl, .. } => self
+                .vars_modulo
+                .iter()
+                .find(|v| matches!(v, TypedTopLevel::Var { name, .. } if *name == decl.name))
+                .cloned(),
+            // T148: os metadados já saíram de `conferir_modelos`; o modelo
+            // que não está lá teve erro.
+            TopLevel::TopLevelModelo(m) => self.modelos.get(&m.nome).map(|meta| TypedTopLevel::Modelo {
+                loc: m.loc,
+                meta: meta.clone(),
+            }),
             // Já reportado como erro na passada 1.
             _ => None,
         }
+    }
+
+    /// Passada 2 de um método ou função associada (T115): o corpo, com
+    /// `self` em escopo quando há receptor.
+    ///
+    /// `self` entra como [`SymbolKind::Param`] do tipo do record: atribuir a
+    /// ele inteiro é recusado e escrever num campo (`self.x = 1`) é aceito —
+    /// exatamente a regra de todo parâmetro composto (ADR 0007), que é o que
+    /// faz a mutação aparecer para quem chamou.
+    fn check_metodo(
+        &mut self,
+        loc: Loc,
+        class: &str,
+        name: &str,
+        params: &[ast::Decl],
+        block: &Stat,
+        estatico: bool,
+    ) -> Option<TypedTopLevel> {
+        // Ausente da tabela = recusado na passada 1, com erro claro lá. Uma
+        // entrada de **outra** declaração (a primeira de um nome repetido)
+        // também não é desta: o erro de duplicata já saiu, e checar este
+        // corpo contra a assinatura da outra só somaria ruído.
+        let metodo = self.metodos.get(class).and_then(|ms| ms.get(name)).cloned()?;
+        if metodo.def_loc != loc || metodo.estatico != estatico {
+            return None;
+        }
+        let record_ty = self.records.get(class).cloned()?;
+
+        self.st.open_block();
+        if !estatico {
+            self.st
+                .add_symbol("self", record_ty.clone(), SymbolKind::Param, loc);
+        }
+        for (param, ty) in params.iter().zip(metodo.params.iter()) {
+            if self.reject_variant_name(param.loc, &param.name) {
+                continue;
+            }
+            self.st
+                .add_symbol(&param.name, ty.clone(), SymbolKind::Param, param.loc);
+            self.record_use(param.loc, param.loc, &param.name, ty);
+        }
+
+        let body = self.check_stat(block, &metodo.rettypes);
+        self.close_scope(loc);
+
+        let mut body = body?;
+        fixup_mutability(&mut body, &self.assigned);
+        let named_params = params
+            .iter()
+            .zip(metodo.params)
+            .map(|(p, t)| (p.name.clone(), t))
+            .collect();
+        Some(TypedTopLevel::Method {
+            loc,
+            record: class.to_string(),
+            name: name.to_string(),
+            estatico,
+            params: named_params,
+            rettypes: metodo.rettypes,
+            body: Box::new(body),
+            inferido: Inferido::default(),
+        })
     }
 
     fn check_stat(&mut self, stat: &Stat, rettypes: &[Type]) -> Option<TypedStat> {
@@ -2208,8 +3085,14 @@ impl Checker {
                             );
                             return None;
                         }
-                        let optional = Type::Option {
-                            base: Box::new(value.ty.clone()),
+                        // Um valor que já é `T?` (`local h? = req.cabecalho(...)`,
+                        // como a mensagem do `local h = ...` sugere) dá `T?`, e
+                        // não `T??` — que nenhum `~= nil` estreitaria a `T`.
+                        let optional = match &value.ty {
+                            Type::Option { .. } => value.ty.clone(),
+                            outro => Type::Option {
+                                base: Box::new(outro.clone()),
+                            },
                         };
                         let value = Self::widen_to_option(&optional, value);
                         (optional, value)
@@ -2266,7 +3149,7 @@ impl Checker {
                 // passa por `adjust_to_one` (T65), que é para posição de
                 // expressão.
                 let call = match callexp {
-                    Exp::ExpCall { loc, exp, args } => self.check_call(loc, exp, args)?.0,
+                    Exp::ExpCall { loc, exp, args } => self.check_call(loc, exp, args, None)?.0,
                     other => self.check_exp(other, None)?,
                 };
                 Some(TypedStat::Call { loc: *loc, call })
@@ -2602,6 +3485,10 @@ impl Checker {
             && let Some(nome) = nome_testado
             && let Some(symbol) = self.st.find_symbol(&nome).cloned()
             && let Type::Option { base } = &symbol.ty
+            // Variável de módulo não estreita (T126): uma chamada no meio do
+            // ramo pode trocá-la por `nil`. A mensagem de `reject_option`
+            // pede para guardá-la numa local antes do teste.
+            && symbol.kind != SymbolKind::ModVar
         {
             // O símbolo estreitado guarda o **mesmo** `kind` e `def_loc` do
             // original: atribuir ao nome dentro do ramo continua alcançando
@@ -2890,6 +3777,20 @@ valor precisam de nomes diferentes.",
                     );
                     return None;
                 }
+                // Num template (T138), a página tem de sair igual no
+                // servidor e no navegador, e a ordem de um map não sai: o
+                // `HashMap` do Rust não tem ordem, o `Map` do JS segue a da
+                // inserção.
+                if crate::visao::posicao_no_template(loc).is_some() {
+                    self.error(
+                        loc,
+                        "`{#para k, v em ...}` percorre um map, e a ordem de um map não é a \
+                         mesma no servidor e no navegador: a página mudaria ao ser montada. \
+                         Percorra uma lista (`{T}`), na ordem em que a página deve mostrar."
+                            .to_string(),
+                    );
+                    return None;
+                }
                 let key_ty_esperado = (**keys).clone();
                 let value_ty_esperado = (**values).clone();
                 let key_ty = self.for_in_var_type(&decls[0], &key_ty_esperado, "a chave")?;
@@ -3103,16 +4004,21 @@ valor precisam de nomes diferentes.",
                     // sempre `mut` (template do T15), e no `for`-in a
                     // ligação é emitida pelo codegen, que decide o `mut`
                     // por conta própria. `Local` é registrada mais abaixo,
-                    // após a atribuição validar.
-                    SymbolKind::ForVar | SymbolKind::Local { .. } => {}
+                    // após a atribuição validar. Variável de módulo (T126)
+                    // é sempre atribuível: vive no `Estado`.
+                    SymbolKind::ForVar | SymbolKind::Local { .. } | SymbolKind::ModVar => {}
                 }
 
                 let decl_id = match symbol.kind {
                     SymbolKind::Local { decl_id } => Some(decl_id),
                     _ => None,
                 };
+                let lvalue = match symbol.kind {
+                    SymbolKind::ModVar => TypedLValue::ModVar(name.clone()),
+                    _ => TypedLValue::Name(name.clone()),
+                };
                 Some(AssignTarget {
-                    lvalue: TypedLValue::Name(name.clone()),
+                    lvalue,
                     ty: symbol.ty,
                     decl_id,
                     name: Some(name.clone()),
@@ -3154,10 +4060,35 @@ valor precisam de nomes diferentes.",
                         );
                         return None;
                     }
-                    SymbolKind::Param | SymbolKind::ForVar | SymbolKind::Local { .. } => {}
+                    SymbolKind::Param
+                    | SymbolKind::ForVar
+                    | SymbolKind::Local { .. }
+                    | SymbolKind::ModVar => {}
                 }
 
                 let target = self.check_var(&loc, var)?;
+                // T148: a relação é da consulta; o programa muda a coluna.
+                if let Some((modelo, campo)) = modelo::relacao_no_caminho(&target) {
+                    let dica = self
+                        .modelo_do_record(&modelo)
+                        .and_then(|m| {
+                            m.relacoes.iter().find_map(|r| match r {
+                                RelacaoDeModelo::PertenceA { campo: c, coluna, .. } if *c == campo => {
+                                    Some(format!(" Para trocar, atribua '{coluna}'."))
+                                }
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or_default();
+                    self.error(
+                        loc,
+                        format!(
+                            "não é possível atribuir através da relação '{campo}' de \
+                             '{modelo}': quem a preenche é a consulta.{dica}"
+                        ),
+                    );
+                    return None;
+                }
                 let target_ty = target.ty.clone();
                 let lvalue = match target.kind {
                     TypedExpKind::Index { base, index } => TypedLValue::Index { base, index },
@@ -3452,7 +4383,7 @@ valor precisam de nomes diferentes.",
         {
             // Chamada crua, sem `adjust_to_one`: é a aridade completa
             // que interessa, como em `check_extra` (T65).
-            let (call, rettypes) = self.check_call(call_loc, exp, args)?;
+            let (call, rettypes) = self.check_call(call_loc, exp, args, None)?;
             if rettypes.len() != alvos {
                 self.error(
                     loc,
@@ -3562,16 +4493,30 @@ valor precisam de nomes diferentes.",
                 ty: Type::Boolean,
                 kind: TypedExpKind::Bool(*value),
             }),
+            // Um literal num lugar que espera `decimal` (T146) é lido do
+            // texto, sem passar pelo float: `32.90` é exatamente 32,90.
+            Exp::ExpInteger { loc, value } if espera_decimal(context) => {
+                self.literal_decimal(*loc, &value.to_string())
+            }
+            Exp::ExpFloat { loc, texto, .. } if espera_decimal(context) => {
+                self.literal_decimal(*loc, texto)
+            }
             Exp::ExpInteger { loc, value } => Some(TypedExp {
                 loc: *loc,
                 ty: Type::Integer,
                 kind: TypedExpKind::Integer(*value),
             }),
-            Exp::ExpFloat { loc, value } => Some(TypedExp {
+            Exp::ExpFloat { loc, value, .. } => Some(TypedExp {
                 loc: *loc,
                 ty: Type::Float,
                 kind: TypedExpKind::Float(*value),
             }),
+            // Uma string num lugar que espera `data` ou `data_hora` (T147) é
+            // um literal de data, conferido aqui: `"2026-12-11"`.
+            Exp::ExpString { loc, value } if espera_data(context).is_some() => {
+                let tipo = espera_data(context).expect("conferido no guarda");
+                self.literal_data(*loc, value, tipo)
+            }
             Exp::ExpString { loc, value } => Some(TypedExp {
                 loc: *loc,
                 ty: Type::String,
@@ -3581,12 +4526,24 @@ valor precisam de nomes diferentes.",
             Exp::ExpConcat { loc, exps } => {
                 let mut typed_exps = Vec::with_capacity(exps.len());
                 let mut ok = true;
+                // T190: `{x}` num template aceita `T?`, e o `nil` não
+                // escreve nada. O desaçúcar da `visao` escreve `x .. ""`
+                // com as duas partes na mesma posição, o que nenhum fonte
+                // consegue.
+                let do_template = matches!(
+                    exps.as_slice(),
+                    [_, Exp::ExpString { loc: l, value }] if value.is_empty() && l == loc
+                );
                 for e in exps {
                     match self.check_exp(e, None) {
                         Some(typed) => {
+                            let mostrado = match &typed.ty {
+                                Type::Option { base } if do_template => base.as_ref(),
+                                ty => ty,
+                            };
                             // `T?` concatenado tem a mensagem da T68, não a
                             // genérica de operando de `..`.
-                            if self.reject_option(&typed) {
+                            if !do_template && self.reject_option(&typed) {
                                 ok = false;
                                 typed_exps.push(typed);
                                 continue;
@@ -3596,13 +4553,19 @@ valor precisam de nomes diferentes.",
                             // conversão em si fica no codegen. `Boolean` e
                             // `Nil` seguem rejeitados.
                             if !matches!(
-                                typed.ty,
-                                Type::String | Type::Integer | Type::Float | Type::Value
+                                mostrado,
+                                Type::String
+                                    | Type::Integer
+                                    | Type::Float
+                                    | Type::Decimal
+                                    | Type::Data
+                                    | Type::DataHora
+                                    | Type::Value
                             ) {
                                 self.error(
                                     typed.loc,
                                     format!(
-                                        "operando de `..` precisa ser string, integer ou float, encontrado {}.",
+                                        "operando de `..` precisa ser string, integer, float, decimal, data ou data_hora, encontrado {}.",
                                         type_name(&typed.ty)
                                     ),
                                 );
@@ -3625,11 +4588,11 @@ valor precisam de nomes diferentes.",
             // Chamada em posição de expressão: com N>1 retornos, ajusta
             // para o primeiro valor (T65).
             Exp::ExpCall { loc, exp, args } => {
-                let (call, rettypes) = self.check_call(loc, exp, args)?;
+                let (call, rettypes) = self.check_call(loc, exp, args, context)?;
                 Some(self.adjust_to_one(call, &rettypes))
             }
             Exp::ExpInitList { loc, fields } => self.check_init_list(*loc, fields, context),
-            Exp::ExpUnop { loc, op, exp } => self.check_unop(*loc, op, exp),
+            Exp::ExpUnop { loc, op, exp } => self.check_unop(*loc, op, exp, context),
             Exp::ExpBinop { loc, lhs, op, rhs } => self.check_binop(*loc, op, lhs, rhs),
             Exp::ExpCast { loc, exp, target } => self.check_cast(*loc, exp, target),
             // `ExpAdjust`/`ExpExtra` (T65): nós de ajuste de retorno
@@ -3643,7 +4606,7 @@ valor precisam de nomes diferentes.",
                     exp,
                     args,
                 } => {
-                    let (call, rettypes) = self.check_call(call_loc, exp, args)?;
+                    let (call, rettypes) = self.check_call(call_loc, exp, args, context)?;
                     Some(self.adjust_to_one(call, &rettypes))
                 }
                 // Ajustar o que já é escalar não muda nada.
@@ -3684,7 +4647,10 @@ valor precisam de nomes diferentes.",
             Some(Type::Record {
                 name: rname,
                 fields: rfields,
-            }) => self.check_record_lit(loc, fields, rname, rfields),
+            }) => {
+                let rfields = self.campos_do_record(rname, rfields);
+                self.check_record_lit(loc, fields, rname, &rfields)
+            }
             Some(other) => {
                 self.error(
                     loc,
@@ -3914,13 +4880,34 @@ valor precisam de nomes diferentes.",
                 ok = false;
                 continue;
             }
+            // T148: a relação não entra no literal.
+            if let Type::Relacao { .. } = expected_ty {
+                let coluna = format!("{fname}_id");
+                let dica = if rfields.iter().any(|(n, _)| *n == coluna) {
+                    format!("; dê o '{coluna}'")
+                } else {
+                    String::new()
+                };
+                self.error(
+                    field.loc,
+                    format!(
+                        "'{fname}' é uma relação de '{rname}' e não entra no literal: quem a \
+                         preenche é a consulta{dica}."
+                    ),
+                );
+                ok = false;
+                continue;
+            }
             // Go-to-definition (T49): `nome = valor` num construtor de
             // record também é um uso do campo, não só `p.campo`.
-            if let Some(&def_loc) = self.field_def_locs.get(&(rname.to_string(), fname.clone())) {
-                self.record_use(field.loc, def_loc, fname, expected_ty);
+            if let Some(onde) = self.onde_do_campo(rname, fname) {
+                self.registra_uso(field.loc, onde, fname, texto_do_tipo(expected_ty));
             }
             match self.check_exp(&field.exp, Some(expected_ty)) {
                 Some(typed) => {
+                    // `obs = nil` e `obs = "x"` num campo `string?`: a mesma
+                    // injeção `T → T?` da declaração e do argumento (T68).
+                    let typed = Self::widen_to_option(expected_ty, typed);
                     if !expected_ty.compatible(&typed.ty) {
                         self.error(
                             typed.loc,
@@ -3939,14 +4926,58 @@ valor precisam de nomes diferentes.",
             }
         }
 
-        for (fname, _) in rfields {
-            if !seen.contains(fname) {
-                self.error(
-                    loc,
-                    format!("falta o campo '{fname}' no construtor de '{rname}'."),
-                );
-                ok = false;
+        // Campo omitido com `padrao` (T118) recebe o valor padrão.
+        let regras = self.regras_do_record(rname);
+        for (i, (fname, fty)) in rfields.iter().enumerate() {
+            if seen.contains(fname) {
+                continue;
             }
+            let padrao = regras
+                .as_ref()
+                .and_then(|rs| rs.get(i))
+                .and_then(|r| crate::regras::padrao(r));
+            if let Some(valor) = padrao {
+                let typed = crate::regras::padrao_tipado(loc, valor, fty);
+                typed_by_name.push((fname.clone(), Self::widen_to_option(fty, typed)));
+                continue;
+            }
+            // T148: a relação omitida é a não carregada, e o `automatico`
+            // omitido fica com a época: quem o preenche é o `cria`.
+            if let Type::Relacao { .. } = fty {
+                typed_by_name.push((
+                    fname.clone(),
+                    TypedExp { loc, ty: fty.clone(), kind: TypedExpKind::RelacaoVazia },
+                ));
+                continue;
+            }
+            let automatico = self
+                .modelo_do_record(rname)
+                .and_then(|m| m.coluna(fname))
+                .is_some_and(|c| c.automatico);
+            if automatico {
+                let base = match fty {
+                    Type::Option { base } => (**base).clone(),
+                    t => t.clone(),
+                };
+                let kind = match base {
+                    Type::DataHora => TypedExpKind::DataHora(0),
+                    _ => TypedExpKind::Data(0),
+                };
+                let typed = TypedExp { loc, ty: base, kind };
+                typed_by_name.push((fname.clone(), Self::widen_to_option(fty, typed)));
+                continue;
+            }
+            // T177: o campo opcional do record de uma capability.
+            if matches!(fty, Type::Option { .. }) && crate::capabilities::record_pelo_nome(rname).is_some() {
+                let nada = TypedExp { loc, ty: Type::Nil, kind: TypedExpKind::Nil };
+                typed_by_name.push((fname.clone(), Self::widen_to_option(fty, nada)));
+                continue;
+            }
+            self.error(
+                loc,
+                format!("falta o campo '{fname}' no construtor de '{rname}'."),
+            );
+            ok = false;
         }
 
         if !ok {
@@ -3992,8 +5023,25 @@ valor precisam de nomes diferentes.",
             return None;
         };
 
-        let lhs = self.check_exp(lhs, None)?;
-        let rhs = self.check_exp(rhs, None)?;
+        let mut lhs_t = self.check_exp(lhs, None)?;
+        let mut rhs_t = self.check_exp(rhs, None)?;
+        // Um literal ao lado de um `decimal` (T146) é decimal, lido do
+        // texto: `preco + 0.10` não passa pelo float.
+        if lhs_t.ty == Type::Decimal && eh_literal_numerico(rhs) {
+            rhs_t = self.check_exp(rhs, Some(&Type::Decimal))?;
+        }
+        if rhs_t.ty == Type::Decimal && eh_literal_numerico(lhs) {
+            lhs_t = self.check_exp(lhs, Some(&Type::Decimal))?;
+        }
+        // E uma string ao lado de uma data (T147) é um literal de data:
+        // `vencimento < "2026-12-31"`.
+        if matches!(lhs_t.ty, Type::Data | Type::DataHora) && matches!(rhs, Exp::ExpString { .. }) {
+            rhs_t = self.check_exp(rhs, Some(&lhs_t.ty.clone()))?;
+        }
+        if matches!(rhs_t.ty, Type::Data | Type::DataHora) && matches!(lhs, Exp::ExpString { .. }) {
+            lhs_t = self.check_exp(lhs, Some(&rhs_t.ty.clone()))?;
+        }
+        let (lhs, rhs) = (lhs_t, rhs_t);
 
         // Um `T?` só é operando legítimo de `==`/`~=` (o teste de presença);
         // em qualquer outro operador é o erro "pode ser nil" da T68, e é
@@ -4002,6 +5050,38 @@ valor precisam de nomes diferentes.",
         // tipo base, é a ausência possível.
         if !matches!(op, BinOp::Eq | BinOp::Ne) && self.reject_option_operands([&lhs, &rhs]) {
             return None;
+        }
+        let datas = [&lhs.ty, &rhs.ty]
+            .into_iter()
+            .find(|t| matches!(t, Type::Data | Type::DataHora))
+            .cloned();
+        if let Some(tipo) = datas
+            && let Some(resultado) = self.check_binop_datas(loc, op, op_str, &tipo, &lhs, &rhs)
+        {
+            let ty = resultado?;
+            return Some(TypedExp {
+                loc,
+                ty,
+                kind: TypedExpKind::Binop {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            });
+        }
+        if (lhs.ty == Type::Decimal || rhs.ty == Type::Decimal)
+            && let Some(resultado) = self.check_binop_decimal(loc, op, op_str, &lhs, &rhs)
+        {
+            let ty = resultado?;
+            return Some(TypedExp {
+                loc,
+                ty,
+                kind: TypedExpKind::Binop {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+            });
         }
 
         let ty = match op {
@@ -4124,6 +5204,158 @@ valor precisam de nomes diferentes.",
         })
     }
 
+    /// Os operadores com um `decimal` (T146). `None` deixa o operador para
+    /// as regras gerais (`and`, `or` e os bit a bit, que já recusam o
+    /// decimal com a mensagem de sempre); `Some(None)` é um erro já
+    /// reportado.
+    fn check_binop_decimal(
+        &mut self,
+        loc: Loc,
+        op: BinOp,
+        op_str: &str,
+        lhs: &TypedExp,
+        rhs: &TypedExp,
+    ) -> Option<Option<Type>> {
+        let resultado = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => Type::Decimal,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                Type::Boolean
+            }
+            BinOp::Div => {
+                self.error(
+                    loc,
+                    "`/` não divide decimais: use `decimal.divide(a, b, casas)`, que diz \
+                     quantas casas o resultado tem e arredonda meio para o par.",
+                );
+                return Some(None);
+            }
+            BinOp::IDiv | BinOp::Mod | BinOp::Pow => {
+                self.error(
+                    loc,
+                    format!(
+                        "`{op_str}` não vale para decimal: arredonde com \
+                         `decimal.arredonda(x, casas)` ou divida com `decimal.divide(a, b, casas)`."
+                    ),
+                );
+                return Some(None);
+            }
+            _ => return None,
+        };
+        let mut ok = true;
+        for lado in [lhs, rhs] {
+            match lado.ty {
+                Type::Decimal | Type::Integer => {}
+                Type::Float => {
+                    self.error(
+                        lado.loc,
+                        format!(
+                            "`{op_str}` não mistura decimal com float: o float já perdeu a \
+                             exatidão. Escreva o número como literal (ele vira decimal) ou \
+                             converta o decimal com `as float`, se a conta pode ser aproximada."
+                        ),
+                    );
+                    ok = false;
+                }
+                ref outro => {
+                    self.error(
+                        lado.loc,
+                        format!(
+                            "operando de `{op_str}` com decimal precisa ser decimal ou integer, \
+                             encontrado {}.",
+                            type_name(outro)
+                        ),
+                    );
+                    ok = false;
+                }
+            }
+        }
+        Some(ok.then_some(resultado))
+    }
+
+    /// Os operadores com `data` ou `data_hora` (T147): só a comparação, entre
+    /// dois valores do mesmo tipo. A conta é por função, que diz a unidade
+    /// (`tempo.soma_dias`, `tempo.dias_entre`). `None` deixa o operador para
+    /// as regras gerais (`and`, `or`, bit a bit), que já o recusam.
+    fn check_binop_datas(
+        &mut self,
+        loc: Loc,
+        op: BinOp,
+        op_str: &str,
+        tipo: &Type,
+        lhs: &TypedExp,
+        rhs: &TypedExp,
+    ) -> Option<Option<Type>> {
+        let nome = type_name(tipo);
+        match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {}
+            BinOp::Add | BinOp::Sub => {
+                let dica = if *tipo == Type::Data {
+                    "`tempo.soma_dias(d, n)`, `tempo.soma_meses(d, n)` ou `tempo.dias_entre(a, b)`"
+                } else {
+                    "`tempo.soma_segundos(t, n)` ou `tempo.segundos_entre(a, b)`"
+                };
+                self.error(loc, format!("`{op_str}` não faz conta com {nome}: use {dica}, que dizem a unidade."));
+                return Some(None);
+            }
+            BinOp::Mul | BinOp::Div | BinOp::IDiv | BinOp::Mod | BinOp::Pow => {
+                self.error(loc, format!("`{op_str}` não vale para {nome}."));
+                return Some(None);
+            }
+            _ => return None,
+        }
+        let mut ok = true;
+        for lado in [lhs, rhs] {
+            if !lado.ty.equals(tipo) {
+                self.error(
+                    lado.loc,
+                    format!(
+                        "operando de `{op_str}` com {nome} precisa ser {nome}, encontrado {}.",
+                        type_name(&lado.ty)
+                    ),
+                );
+                ok = false;
+            }
+        }
+        Some(ok.then_some(Type::Boolean))
+    }
+
+    /// Um literal `data` (`"2026-12-11"`) ou `data_hora` (RFC 3339,
+    /// `"2026-12-11T13:45:00Z"`), conferido na compilação (T147).
+    fn literal_data(&mut self, loc: Loc, texto: &str, tipo: Type) -> Option<TypedExp> {
+        let kind = if tipo == Type::Data {
+            titan_runtime::Data::de_texto(texto).map(|d| TypedExpKind::Data(d.dias()))
+        } else {
+            titan_runtime::DataHora::de_texto(texto).map(|t| TypedExpKind::DataHora(t.ms()))
+        };
+        match kind {
+            Some(kind) => Some(TypedExp { loc, ty: tipo, kind }),
+            None => {
+                let forma = if tipo == Type::Data {
+                    "uma data é \"AAAA-MM-DD\", entre os anos 1 e 9999"
+                } else {
+                    "uma data_hora é RFC 3339, com o fuso: \"2026-12-11T13:45:00Z\" ou \"2026-12-11T10:45:00-03:00\""
+                };
+                self.error(loc, format!("literal {} inválido: {texto:?}; {forma}.", type_name(&tipo)));
+                None
+            }
+        }
+    }
+
+    /// Um literal `decimal` (T146): o texto como foi escrito, conferido.
+    fn literal_decimal(&mut self, loc: Loc, texto: &str) -> Option<TypedExp> {
+        match titan_runtime::Decimal::de_texto(texto) {
+            Ok(d) => Some(TypedExp {
+                loc,
+                ty: Type::Decimal,
+                kind: TypedExpKind::Decimal(d.to_string()),
+            }),
+            Err(e) => {
+                self.error(loc, format!("literal decimal inválido: {e}"));
+                None
+            }
+        }
+    }
+
     /// Reporta um erro por lado não-numérico de um operador aritmético,
     /// apontando o `loc` do operando culpado.
     fn check_numeric_operands(&mut self, op_str: &str, lhs: &TypedExp, rhs: &TypedExp) -> bool {
@@ -4187,6 +5419,14 @@ valor precisam de nomes diferentes.",
     /// vira identidade — recusá-lo só criaria atrito em código genérico sem
     /// proteger nada.
     fn check_cast(&mut self, loc: Loc, exp: &Exp, target: &ast::Type) -> Option<TypedExp> {
+        // `json.decodifica(s) as T` (T117): o `as` não converte, ele diz ao
+        // decodificador o tipo que o JSON deve ter.
+        if let Some((call_loc, args)) = self.chamada_json_decodifica(exp) {
+            let target_ty = self.resolve_type(target)?;
+            return self
+                .check_json(call_loc, "decodifica", args, Some(target_ty))
+                .map(|(typed, _)| typed);
+        }
         // O alvo é resolvido **antes** do operando para que `x as {inexistente}`
         // reclame do tipo, que é o erro mais próximo do que o programador
         // escreveu.
@@ -4200,6 +5440,36 @@ valor precisam de nomes diferentes.",
             // Numérica, nos dois sentidos.
             (Type::Integer, Type::Float) => CastKind::IntToFloat,
             (Type::Float, Type::Integer) => CastKind::FloatToInt,
+            // `decimal` (T146): de integer, exato; para float, aproximado.
+            (Type::Integer, Type::Decimal) => CastKind::IntToDecimal,
+            (Type::Decimal, Type::Float) => CastKind::DecimalToFloat,
+            (Type::Float, Type::Decimal) => {
+                self.error(
+                    loc,
+                    "float não vira decimal por `as`: o float já perdeu a exatidão. Escreva o \
+                     número como literal ou leia do texto com `decimal.de_texto(s)`.",
+                );
+                return None;
+            }
+            (Type::Decimal, Type::Integer) => {
+                self.error(
+                    loc,
+                    "decimal não vira integer por `as`: diga como arredondar com \
+                     `decimal.arredonda(x, 0)` e, se precisar do integer, \
+                     `decimal.para_inteiro(x)`.",
+                );
+                return None;
+            }
+            (origem, Type::Value) if let Some(nome) = tipo_sem_value(origem) => {
+                self.error(
+                    loc,
+                    format!(
+                        "{nome} não sobe para `value`: o `value` guarda as primitivas de \
+                         sempre; converta o {nome} para string (`x .. \"\"`) antes."
+                    ),
+                );
+                return None;
+            }
             // Tipo soma → `value` é a única subida que **não** vale (T77):
             // `titan_runtime::Value` tem um braço por forma de valor do Titan
             // — `Nil`, `Boolean`, `Integer`, `Float`, `String`, `Array`,
@@ -4276,7 +5546,13 @@ valor precisam de nomes diferentes.",
     /// T30 (lacuna do parser fechada ali; `check_unop` já sabia mapear `"#"`
     /// desde a T29). `~` (bitwise NOT) entrou na T61: `Integer` → `Integer`,
     /// sem coerção de float.
-    fn check_unop(&mut self, loc: Loc, op_str: &str, exp: &Exp) -> Option<TypedExp> {
+    fn check_unop(
+        &mut self,
+        loc: Loc,
+        op_str: &str,
+        exp: &Exp,
+        context: Option<&Type>,
+    ) -> Option<TypedExp> {
         let op = match op_str {
             "-" => UnOp::Neg,
             "not" => UnOp::Not,
@@ -4294,7 +5570,13 @@ valor precisam de nomes diferentes.",
             }
         };
 
-        let exp = self.check_exp(exp, None)?;
+        // `-32.90` num lugar que espera `decimal` (T146): o literal também.
+        let contexto = if op == UnOp::Neg && espera_decimal(context) {
+            context
+        } else {
+            None
+        };
+        let exp = self.check_exp(exp, contexto)?;
         // Mesma regra do binário: `-x`, `not x`, `#x` e `~x` exigem o valor
         // presente (T68).
         if self.reject_option(&exp) {
@@ -4302,11 +5584,11 @@ valor precisam de nomes diferentes.",
         }
         let ty = match op {
             UnOp::Neg => {
-                if !is_numeric(&exp.ty) {
+                if !is_numeric(&exp.ty) && exp.ty != Type::Decimal {
                     self.error(
                         exp.loc,
                         format!(
-                            "operando de `-` unário precisa ser numérico (integer ou float), encontrado {}.",
+                            "operando de `-` unário precisa ser numérico (integer, float ou decimal), encontrado {}.",
                             type_name(&exp.ty)
                         ),
                     );
@@ -4344,11 +5626,13 @@ valor precisam de nomes diferentes.",
                 Type::Integer
             }
             UnOp::Len => {
-                if !matches!(exp.ty, Type::Array { .. } | Type::String) {
+                // Map entra na T118: `#p.validar() == 0` é como se pergunta
+                // se não há erro.
+                if !matches!(exp.ty, Type::Array { .. } | Type::String | Type::Map { .. }) {
                     self.error(
                         exp.loc,
                         format!(
-                            "`#` espera um array ou string, encontrado {}.",
+                            "`#` espera um array, string ou map, encontrado {}.",
                             type_name(&exp.ty)
                         ),
                     );
@@ -4399,12 +5683,28 @@ valor precisam de nomes diferentes.",
                     self.error(*loc, format!("'{name}' é um módulo, não um valor."));
                     None
                 }
+                Some(Symbol {
+                    kind: SymbolKind::ModVar,
+                    ..
+                }) if self.em_inicializador => {
+                    self.error(
+                        *loc,
+                        format!(
+                            "o valor inicial de uma variável de módulo não pode ler outra variável de módulo ('{name}'): ele roda antes do programa, e a ordem entre elas não é parte do contrato."
+                        ),
+                    );
+                    None
+                }
                 Some(symbol) => {
                     self.record_use(*loc, symbol.def_loc, name, &symbol.ty);
+                    let kind = match symbol.kind {
+                        SymbolKind::ModVar => TypedExpKind::ModVar(name.clone()),
+                        _ => TypedExpKind::Var(name.clone()),
+                    };
                     Some(TypedExp {
                         loc: *loc,
                         ty: symbol.ty,
-                        kind: TypedExpKind::Var(name.clone()),
+                        kind,
                     })
                 }
                 None => {
@@ -4464,6 +5764,17 @@ valor precisam de nomes diferentes.",
                     },
                 })
             }
+            // `contas.AdministrarContas` (T174): a variante sem payload de um
+            // enum de outro módulo, pelo nome do módulo.
+            Var::VarDot { loc, exp, name } if self.variante_de_modulo(exp, name).is_some() => {
+                let enum_name = self.variante_de_modulo(exp, name).expect("conferido na guarda");
+                self.check_variant_construction(*loc, &enum_name, name, &[])
+            }
+            Var::VarDot { loc, exp, name } if self.membro_que_falta(exp, name).is_some() => {
+                let mensagem = self.membro_que_falta(exp, name).expect("conferido na guarda");
+                self.error(*loc, mensagem);
+                None
+            }
             Var::VarDot { loc, exp, name } => {
                 let base = self.check_exp(exp, None)?;
                 // `p.x` com `p: Ponto?` (T68), pelo mesmo motivo da
@@ -4492,6 +5803,8 @@ valor precisam de nomes diferentes.",
                     );
                     return None;
                 };
+                let rname = &rname.clone();
+                let fields = self.campos_do_record(rname, fields);
                 let Some((_, field_ty)) = fields.iter().find(|(fname, _)| fname == name) else {
                     self.error(
                         *loc,
@@ -4502,20 +5815,44 @@ valor precisam de nomes diferentes.",
                 let field_ty = field_ty.clone();
                 // Go-to-definition (T49): salta para a declaração do campo
                 // dentro do `record ... end`, não para o record inteiro.
-                if let Some(&def_loc) = self
-                    .field_def_locs
-                    .get(&(rname.clone(), name.clone()))
-                {
-                    self.record_use(*loc, def_loc, name, &field_ty);
+                if let Some(onde) = self.onde_do_campo(rname, name) {
+                    self.registra_uso(*loc, onde, name, texto_do_tipo(&field_ty));
                 }
-                Some(TypedExp {
+                // T148: o campo `privado` não chega ao navegador.
+                if let Some(componente) = self.em_componente.clone()
+                    && self.modelo_do_record(rname).is_some_and(|m| m.privado(name))
+                {
+                    self.error(
+                        *loc,
+                        format!(
+                            "o campo '{name}' de '{rname}' é `privado` e não chega ao \
+                             navegador: o componente '{componente}' não pode lê-lo."
+                        ),
+                    );
+                    return None;
+                }
+                let campo = TypedExp {
                     loc: *loc,
-                    ty: field_ty,
+                    ty: field_ty.clone(),
                     kind: TypedExpKind::Field {
                         base: Box::new(base),
                         name: name.clone(),
                     },
-                })
+                };
+                // T148: ler a relação dá o valor de lá, se a consulta o
+                // carregou.
+                if let Type::Relacao { base: alvo } = field_ty {
+                    return Some(TypedExp {
+                        loc: *loc,
+                        ty: *alvo,
+                        kind: TypedExpKind::LeRelacao {
+                            exp: Box::new(campo),
+                            modelo: rname.clone(),
+                            campo: name.clone(),
+                        },
+                    });
+                }
+                Some(campo)
             }
         }
     }
@@ -4575,8 +5912,9 @@ valor precisam de nomes diferentes.",
             // as d`, T72) e é o que aparece nas mensagens de erro; o
             // `Callee::Module` carrega o nome real do módulo, que é o que o
             // codegen resolve contra `capabilities::lookup_module`.
-            Var::VarDot { exp, name, .. } if self.dot_base_module(exp).is_some() => {
+            Var::VarDot { exp, name, loc: name_loc } if self.dot_base_module(exp).is_some() => {
                 let local_name = self.dot_base_module(exp).expect("checado acima");
+                self.usa_modulo(exp_loc(exp), &local_name);
                 let referencia = self
                     .modules
                     .get(&local_name)
@@ -4592,6 +5930,11 @@ valor precisam de nomes diferentes.",
                             return None;
                         };
                         let module = capability.titan_name.to_string();
+                        let assinatura = Type::Function {
+                            params: function.params.to_vec(),
+                            rettypes: vec![requalify_rettype(&function.rettype, &module)],
+                        };
+                        self.record_use(*name_loc, SEM_DEFINICAO, name, &assinatura);
                         Some((
                             Callee::Module {
                                 module: module.clone(),
@@ -4619,6 +5962,8 @@ valor precisam de nomes diferentes.",
                             self.error(*loc, erro_de_membro(&exportado, &local_name, name));
                             return None;
                         };
+                        let assinatura = Type::Function { params: params.clone(), rettypes: rettypes.clone() };
+                        self.usa_de_fora(*name_loc, &module, name, &assinatura);
                         Some((
                             Callee::Module {
                                 module,
@@ -4631,9 +5976,49 @@ valor precisam de nomes diferentes.",
                     }
                 }
             }
+            // `Produto.novo(...)` e `modelos.Produto.novo(...)` (T115):
+            // função associada, sem receptor.
+            Var::VarDot {
+                exp,
+                name,
+                loc: name_loc,
+            } if self.base_de_record(exp).is_some() => {
+                let record = self.base_de_record(exp).expect("checado acima");
+                let Some(metodo) = self.metodo_de(&record, name) else {
+                    self.error(
+                        *loc,
+                        format!("o record '{record}' não tem função associada '{name}'."),
+                    );
+                    return None;
+                };
+                if !metodo.estatico {
+                    self.error(
+                        *loc,
+                        format!(
+                            "'{name}' é método de '{record}' e precisa de um valor: \
+                             chame como 'valor.{name}(...)'."
+                        ),
+                    );
+                    return None;
+                }
+                self.usa_metodo(*name_loc, &record, name, &metodo);
+                Some((
+                    Callee::Static {
+                        record: record.clone(),
+                        name: name.clone(),
+                    },
+                    format!("{record}.{name}"),
+                    metodo.params,
+                    metodo.rettypes,
+                ))
+            }
             // `df.soma(...)` (T40) — delegado a `resolve_method_callee`,
             // que a forma com dois-pontos (`df:soma(...)`, T72) também usa.
-            Var::VarDot { exp, name, .. } => self.resolve_method_callee(loc, exp, name),
+            Var::VarDot {
+                exp,
+                name,
+                loc: name_loc,
+            } => self.resolve_method_callee(loc, exp, name, Some(*name_loc)),
             _ => {
                 self.error(
                     *loc,
@@ -4659,8 +6044,12 @@ valor precisam de nomes diferentes.",
         loc: &Loc,
         recv_exp: &Exp,
         name: &str,
+        name_loc: Option<Loc>,
     ) -> Option<(Callee, String, Vec<Type>, Vec<Type>)> {
         let receiver = self.check_exp(recv_exp, None)?;
+        if matches!(receiver.ty, Type::Record { .. }) {
+            return self.resolve_record_method(loc, recv_exp, receiver, name, name_loc);
+        }
         let Type::Opaque {
             module,
             name: type_name_,
@@ -4688,6 +6077,13 @@ valor precisam de nomes diferentes.",
         };
         let module = module.clone();
         let recv_name = format!("{module}.{type_name_}");
+        if let Some(name_loc) = name_loc {
+            let assinatura = Type::Function {
+                params: method.params.to_vec(),
+                rettypes: vec![requalify_rettype(&method.rettype, &module)],
+            };
+            self.record_use(name_loc, SEM_DEFINICAO, name, &assinatura);
+        }
         if let Exp::ExpVar { var, .. } = recv_exp
             && let Some(root_name) = root_var_name(var)
             && let Some(Symbol {
@@ -4709,11 +6105,418 @@ valor precisam de nomes diferentes.",
         ))
     }
 
+    /// `p.total()`/`p:total()` com `p` de um record (T115) — o braço de
+    /// [`Self::resolve_method_callee`] para receptor `Record`.
+    ///
+    /// O receptor sai por `&mut` (o `self` é parâmetro composto), então ele
+    /// conta como uso mutável, como o receptor de um opaco.
+    fn resolve_record_method(
+        &mut self,
+        loc: &Loc,
+        recv_exp: &Exp,
+        receiver: TypedExp,
+        name: &str,
+        name_loc: Option<Loc>,
+    ) -> Option<(Callee, String, Vec<Type>, Vec<Type>)> {
+        let Type::Record {
+            name: record,
+            fields,
+        } = receiver.ty.clone()
+        else {
+            unreachable!("só chamado com receptor de tipo Record");
+        };
+        let record = record.as_str();
+        let Some(metodo) = self.metodo_de(record, name) else {
+            let mensagem = if fields.iter().any(|(campo, _)| campo == name) {
+                format!("'{name}' é um campo de '{record}', não um método.")
+            } else {
+                format!("o record '{record}' não tem método '{name}'.")
+            };
+            self.error(*loc, mensagem);
+            return None;
+        };
+        if metodo.estatico {
+            self.error(
+                *loc,
+                format!(
+                    "'{name}' é função associada de '{record}', sem receptor: \
+                     chame como '{record}.{name}(...)'."
+                ),
+            );
+            return None;
+        }
+        if let Exp::ExpVar { var, .. } = recv_exp
+            && let Some(root_name) = root_var_name(var)
+            && let Some(Symbol {
+                kind: SymbolKind::Local { decl_id },
+                ..
+            }) = self.st.find_symbol(&root_name)
+        {
+            self.assigned.insert(*decl_id);
+        }
+        if let Some(name_loc) = name_loc {
+            self.usa_metodo(name_loc, record, name, &metodo);
+        }
+        Some((
+            Callee::RecordMethod {
+                recv: Box::new(receiver),
+                record: record.to_string(),
+                name: name.to_string(),
+            },
+            format!("{record}.{name}"),
+            metodo.params,
+            metodo.rettypes,
+        ))
+    }
+
     /// Se `exp` é `ExpVar(VarName(nome))` e `nome` está registrado como
     /// módulo importado, devolve o nome do módulo — usado por
     /// `resolve_callee` para reconhecer a base de `data.read_csv(...)`
     /// (T39) e, mais adiante, distingui-la da base opaca de `df.soma(...)`
     /// (T40).
+    /// `json.decodifica(args)` (ou `j.decodifica` com `import json as j`):
+    /// a posição e os argumentos da chamada.
+    fn chamada_json_decodifica<'e>(&self, exp: &'e Exp) -> Option<(Loc, &'e [Exp])> {
+        let Exp::ExpCall {
+            loc,
+            exp: callee,
+            args: Args::ArgsFunc { args, .. },
+        } = exp
+        else {
+            return None;
+        };
+        let Exp::ExpVar { var, .. } = callee.as_ref() else {
+            return None;
+        };
+        let Var::VarDot { exp: base, name, .. } = var.as_ref() else {
+            return None;
+        };
+        let local = self.dot_base_module(base)?;
+        match self.modules.get(&local) {
+            Some(ModuleRef::Capability(c)) if c.titan_name == "json" && name == "decodifica" => {
+                Some((*loc, args.as_slice()))
+            }
+            _ => None,
+        }
+    }
+
+    /// As duas funções da capability `json` (T117). `alvo` é o tipo do `as`
+    /// em `json.decodifica(s) as T`; sem ele, `decodifica` não sabe o que
+    /// produzir.
+    fn check_json(
+        &mut self,
+        loc: Loc,
+        funcao: &str,
+        args: &[Exp],
+        alvo: Option<Type>,
+    ) -> Option<(TypedExp, Vec<Type>)> {
+        let callee = Callee::Module {
+            module: "json".to_string(),
+            name: funcao.to_string(),
+        };
+        if funcao == "decodifica" && alvo.is_none() {
+            self.error(
+                loc,
+                "json.decodifica precisa do tipo de destino: escreva \
+                 'json.decodifica(texto) as T', com T o tipo que o JSON deve ter."
+                    .to_string(),
+            );
+            return None;
+        }
+        let [arg] = args else {
+            self.error(
+                loc,
+                format!(
+                    "'json.{funcao}' espera 1 argumento(s), mas recebeu {}.",
+                    args.len()
+                ),
+            );
+            return None;
+        };
+        match alvo {
+            None => {
+                let typed = self.check_exp(arg, None)?;
+                if let Some(motivo) = self.motivo_sem_json(&typed.ty) {
+                    self.error(
+                        typed.loc,
+                        format!(
+                            "json.codifica não aceita {}: {motivo}.",
+                            type_name(&typed.ty)
+                        ),
+                    );
+                    return None;
+                }
+                Some((
+                    TypedExp {
+                        loc,
+                        ty: Type::String,
+                        kind: TypedExpKind::Call {
+                            callee,
+                            args: vec![typed],
+                        },
+                    },
+                    vec![Type::String],
+                ))
+            }
+            Some(alvo) => {
+                let typed = self.check_exp(arg, Some(&Type::String))?;
+                if !Type::String.compatible(&typed.ty) {
+                    self.error(
+                        typed.loc,
+                        format!(
+                            "argumento incompatível em chamada de 'json.decodifica': \
+                             esperado string, encontrado {}.",
+                            type_name(&typed.ty)
+                        ),
+                    );
+                    return None;
+                }
+                if let Some(motivo) = self
+                    .motivo_sem_json(&alvo)
+                    .or_else(|| self.motivo_modelo_de_fora(&alvo))
+                {
+                    self.error(
+                        loc,
+                        format!(
+                            "json.decodifica não produz {}: {motivo}.",
+                            type_name(&alvo)
+                        ),
+                    );
+                    return None;
+                }
+                Some((
+                    TypedExp {
+                        loc,
+                        ty: alvo.clone(),
+                        kind: TypedExpKind::Call {
+                            callee,
+                            args: vec![typed],
+                        },
+                    },
+                    vec![alvo],
+                ))
+            }
+        }
+    }
+
+    /// As conferências da capability `teste` (T188) que não cabem numa
+    /// assinatura: `igual`, de qualquer tipo com forma JSON (é ela que se
+    /// mostra quando os dois diferem), e `confere`, com a mensagem opcional.
+    fn check_teste(&mut self, loc: Loc, funcao: &str, args: &[Exp]) -> Option<(TypedExp, Vec<Type>)> {
+        let typed_args = match (funcao, args) {
+            ("igual", [obtido, esperado]) => {
+                let obtido = self.check_exp(obtido, None)?;
+                if let Some(motivo) = self.motivo_sem_json(&obtido.ty) {
+                    self.error(
+                        obtido.loc,
+                        format!("teste.igual não compara {}: {motivo}.", type_name(&obtido.ty)),
+                    );
+                    return None;
+                }
+                let esperado = self.check_exp(esperado, Some(&obtido.ty))?;
+                let esperado = Self::widen_to_option(&obtido.ty, esperado);
+                if !obtido.ty.compatible(&esperado.ty) {
+                    self.error(
+                        esperado.loc,
+                        format!(
+                            "teste.igual compara dois valores do mesmo tipo: o obtido é {}, e o esperado, {}.",
+                            type_name(&obtido.ty),
+                            type_name(&esperado.ty)
+                        ),
+                    );
+                    return None;
+                }
+                vec![obtido, esperado]
+            }
+            ("confere", [condicao, resto @ ..]) if resto.len() <= 1 => {
+                let condicao = self.check_exp(condicao, Some(&Type::Boolean))?;
+                if condicao.ty != Type::Boolean {
+                    self.error(
+                        condicao.loc,
+                        format!("teste.confere espera uma condição boolean, e recebeu {}.", type_name(&condicao.ty)),
+                    );
+                    return None;
+                }
+                let mut typed = vec![condicao];
+                if let Some(mensagem) = resto.first() {
+                    let mensagem = self.check_exp(mensagem, Some(&Type::String))?;
+                    if !Type::String.compatible(&mensagem.ty) {
+                        self.error(
+                            mensagem.loc,
+                            format!("a mensagem do teste.confere é uma string, e não {}.", type_name(&mensagem.ty)),
+                        );
+                        return None;
+                    }
+                    typed.push(mensagem);
+                }
+                typed
+            }
+            _ => {
+                let espera = if funcao == "igual" { "2 argumentos: teste.igual(obtido, esperado)" } else {
+                    "a condição e, se quiser, a mensagem: teste.confere(condicao, \"o porquê\")"
+                };
+                self.error(loc, format!("'teste.{funcao}' espera {espera}."));
+                return None;
+            }
+        };
+        let callee = Callee::Module { module: crate::capabilities::TESTE.to_string(), name: funcao.to_string() };
+        Some((TypedExp { loc, ty: Type::Nil, kind: TypedExpKind::Call { callee, args: typed_args } }, vec![Type::Nil]))
+    }
+
+    /// Por que `ty` não tem forma JSON, ou `None` se tem (T117).
+    fn motivo_sem_json(&self, ty: &Type) -> Option<String> {
+        self.motivo_sem_json_em(ty, &mut HashSet::new())
+    }
+
+    fn motivo_sem_json_em(&self, ty: &Type, vistos: &mut HashSet<String>) -> Option<String> {
+        match ty {
+            Type::Invalid
+            | Type::Nil
+            | Type::Boolean
+            | Type::Integer
+            | Type::Float
+            | Type::Decimal
+            | Type::Data
+            | Type::DataHora
+            | Type::String => None,
+            Type::Value => Some(
+                "`value` não tem forma JSON fixa; converta para um tipo concreto antes".to_string(),
+            ),
+            Type::Function { .. } => Some("uma função não tem forma JSON".to_string()),
+            Type::Opaque { module, name, .. } => {
+                Some(format!("o tipo opaco '{module}.{name}' não tem forma JSON"))
+            }
+            Type::Consulta { .. } => Some(
+                "uma consulta não tem forma JSON; termine-a com `todos()` ou `selecionar(...)`"
+                    .to_string(),
+            ),
+            Type::Array { elem } => self.motivo_sem_json_em(elem, vistos),
+            Type::Option { base } | Type::Relacao { base } => self.motivo_sem_json_em(base, vistos),
+            Type::Map { keys, values } => {
+                if !matches!(**keys, Type::String | Type::Integer) {
+                    return Some(format!(
+                        "em JSON a chave de um map tem de ser string ou integer, e {} tem \
+                         chave {}",
+                        type_name(ty),
+                        type_name(keys)
+                    ));
+                }
+                self.motivo_sem_json_em(values, vistos)
+            }
+            Type::Record { name, .. } if crate::capabilities::record_pelo_nome(name).is_some() => {
+                Some(format!("o record '{name}', de uma capability, não tem forma JSON"))
+            }
+            Type::Record { name, fields } => {
+                if !vistos.insert(name.clone()) {
+                    return None;
+                }
+                let completo = self.tipo_nominal_completo(name);
+                let campos = match (&completo, fields.is_empty()) {
+                    (Some(Type::Record { fields, .. }), true) => fields.clone(),
+                    _ => fields.clone(),
+                };
+                campos.iter().find_map(|(campo, t)| {
+                    self.motivo_sem_json_em(t, vistos)
+                        .map(|m| format!("o campo '{campo}' de '{name}': {m}"))
+                })
+            }
+            Type::Sum { name, variants } => {
+                if !vistos.insert(name.clone()) {
+                    return None;
+                }
+                let completo = self.tipo_nominal_completo(name);
+                let variantes = match (&completo, variants.is_empty()) {
+                    (Some(Type::Sum { variants, .. }), true) => variants.clone(),
+                    _ => variants.clone(),
+                };
+                variantes.iter().find_map(|(variante, tipos)| {
+                    tipos.iter().find_map(|t| {
+                        self.motivo_sem_json_em(t, vistos)
+                            .map(|m| format!("a variante '{variante}' de '{name}': {m}"))
+                    })
+                })
+            }
+        }
+    }
+
+    /// Os campos de um record. Um `Type::Record` embutido num composto pode
+    /// ser o placeholder sem campos da resolução (recursão por composto:
+    /// `filhos: {No}`); como o tipo é nominal, o record declarado com esse
+    /// nome é a fonte da verdade.
+    fn campos_do_record(&self, name: &str, fields: &[(String, Type)]) -> Vec<(String, Type)> {
+        if !fields.is_empty() {
+            return fields.to_vec();
+        }
+        match self.tipo_nominal_completo(name) {
+            Some(Type::Record { fields, .. }) => fields,
+            _ => Vec::new(),
+        }
+    }
+
+    /// O `Type` completo de um record ou enum pelo nome, deste módulo ou de
+    /// um importado.
+    fn tipo_nominal_completo(&self, name: &str) -> Option<Type> {
+        self.records
+            .get(name)
+            .or_else(|| self.enums.get(name))
+            .cloned()
+            .or_else(|| self.exports.values().find_map(|m| m.tipo(name).cloned()))
+    }
+
+    /// O enum de `modulo.Variante` (T174): `exp` é um módulo do programa
+    /// importado, e `name` é variante de um enum que ele exporta. Dentro de
+    /// um módulo, o nome da variante é único (`variant_owner`).
+    fn variante_de_modulo(&self, exp: &Exp, name: &str) -> Option<String> {
+        let (_, exportado) = self.modulo_do_programa(exp)?;
+        let mut donos: Vec<&String> = exportado
+            .enums
+            .iter()
+            .filter(|(_, ty)| matches!(ty, Type::Sum { variants, .. } if variants.iter().any(|(v, _)| v == name)))
+            .map(|(dono, _)| dono)
+            .collect();
+        donos.sort();
+        donos.first().map(|d| (*d).clone())
+    }
+
+    /// `exp` é o nome de um módulo do programa importado: o nome local e o
+    /// que ele exporta.
+    fn modulo_do_programa(&self, exp: &Exp) -> Option<(String, &ModuloExportado)> {
+        let Exp::ExpVar { var, .. } = exp else {
+            return None;
+        };
+        let Var::VarName { name: local, .. } = var.as_ref() else {
+            return None;
+        };
+        let Some(Symbol { kind: SymbolKind::Module { name: modulo }, .. }) = self.st.find_symbol(local) else {
+            return None;
+        };
+        Some((local.clone(), self.exports.get(modulo)?))
+    }
+
+    /// `modulo.Nome` em que o módulo do programa não tem `Nome` (nem função,
+    /// nem tipo, nem variante): o que ele exporta, com as variantes.
+    fn membro_que_falta(&self, exp: &Exp, name: &str) -> Option<String> {
+        let (local, exportado) = self.modulo_do_programa(exp)?;
+        if exportado.nomes().contains(&name) {
+            return None;
+        }
+        let mut variantes: Vec<&str> = exportado
+            .enums
+            .values()
+            .flat_map(|ty| match ty {
+                Type::Sum { variants, .. } => variants.iter().map(|(v, _)| v.as_str()).collect(),
+                _ => Vec::new(),
+            })
+            .collect();
+        variantes.sort_unstable();
+        let mensagem = erro_de_membro(exportado, &local, name);
+        Some(if variantes.is_empty() {
+            mensagem
+        } else {
+            format!("{mensagem} Variantes dos enums dele: {}.", variantes.join(", "))
+        })
+    }
+
     fn dot_base_module(&self, exp: &Exp) -> Option<String> {
         let Exp::ExpVar { var, .. } = exp else {
             return None;
@@ -4740,7 +6543,53 @@ valor precisam de nomes diferentes.",
         loc: &Loc,
         callee: &Exp,
         args: &Args,
+        context: Option<&Type>,
     ) -> Option<(TypedExp, Vec<Type>)> {
+        // As consultas de um modelo (T150): `Produto.onde(...)`,
+        // `c.todos()`. O contexto diz o record de `selecionar`.
+        if let Some(consulta) = self.talvez_consulta(loc, callee, args, context) {
+            return consulta;
+        }
+        // `p:salvar()` e `p:excluir()` (T151).
+        if let Some(metodo) = self.talvez_metodo_de_registro(loc, callee, args) {
+            return metodo;
+        }
+        // `rota("nome", args)` (T158), quando o programa não tem outro
+        // `rota` à vista.
+        if let (Exp::ExpVar { var, .. }, Args::ArgsFunc { args: arg_exps, .. }) = (callee, args)
+            && let Var::VarName { name, loc: nome_loc } = var.as_ref()
+            && name == "rota"
+            && self.st.find_symbol("rota").is_none()
+        {
+            let typed = self.check_uso_de_rota(*nome_loc, arg_exps)?;
+            return Some((typed, vec![Type::String]));
+        }
+        // `tarefa("nome", args)` (T178), idem.
+        if let (Exp::ExpVar { var, .. }, Args::ArgsFunc { args: arg_exps, .. }) = (callee, args)
+            && let Var::VarName { name, loc: nome_loc } = var.as_ref()
+            && name == "tarefa"
+            && self.st.find_symbol("tarefa").is_none()
+        {
+            let typed = self.check_uso_de_tarefa(*nome_loc, arg_exps)?;
+            return Some((typed, vec![Type::Nil]));
+        }
+        // `t("chave", {nome = x})` (T184), idem.
+        if let (Exp::ExpVar { var, .. }, Args::ArgsFunc { args: arg_exps, .. }) = (callee, args)
+            && let Var::VarName { name, loc: nome_loc } = var.as_ref()
+            && name == "t"
+            && self.st.find_symbol("t").is_none()
+        {
+            let typed = self.check_uso_de_traducao(*nome_loc, arg_exps)?;
+            return Some((typed, vec![Type::String]));
+        }
+        // As partes de um `<form acao>` de template (T163).
+        if let (Exp::ExpVar { var, .. }, Args::ArgsFunc { args: arg_exps, .. }) = (callee, args)
+            && let Var::VarName { name, loc: nome_loc } = var.as_ref()
+            && name == "titan_formulario"
+            && self.st.find_symbol("titan_formulario").is_none()
+        {
+            return self.check_formulario(*nome_loc, arg_exps);
+        }
         // As duas formas de chamada (T72). `ArgsFunc` é `f(x)`,
         // `data.f(x)` e `df.f(x)` — quem é chamado está todo em `callee`.
         // `ArgsMethod` é `df:f(x)`: o receptor é o `callee` e o nome do
@@ -4760,6 +6609,16 @@ valor precisam de nomes diferentes.",
             let ty = typed.ty.clone();
             return Some((typed, vec![ty]));
         }
+        // `modulo.Variante(...)` (T174), com payload.
+        if let Args::ArgsFunc { args: arg_exps, .. } = args
+            && let Exp::ExpVar { var, .. } = callee
+            && let Var::VarDot { exp: base, name, .. } = var.as_ref()
+            && let Some(enum_name) = self.variante_de_modulo(base, name)
+        {
+            let typed = self.check_variant_construction(*loc, &enum_name, name, arg_exps)?;
+            let ty = typed.ty.clone();
+            return Some((typed, vec![ty]));
+        }
 
         let (callee, name, params, rettypes, arg_exps) = match args {
             Args::ArgsFunc { args: arg_exps, .. } => {
@@ -4772,10 +6631,48 @@ valor precisam de nomes diferentes.",
                 ..
             } => {
                 let (callee, name, params, rettypes) =
-                    self.resolve_method_callee(loc, callee, method)?;
+                    self.resolve_method_callee(loc, callee, method, None)?;
                 (callee, name, params, rettypes, arg_exps)
             }
         };
+
+        // T185: o provedor escrito no código está no titan.toml?
+        if let Callee::Module { module, name } = &callee
+            && (module.as_str(), name.as_str()) == ("oidc", "inicia")
+            && let Some(Exp::ExpString { loc, value }) = arg_exps.first()
+        {
+            self.provedores_usados.push((*loc, value.clone()));
+        }
+
+        // T184: antes do programa não há requisição, e o idioma seria sempre
+        // o pt-BR.
+        if self.em_inicializador
+            && let Callee::Module { module, name } = &callee
+            && (module == "formata" || module == "idioma")
+        {
+            self.congela_o_idioma(*loc, &format!("{module}.{name}"));
+            return None;
+        }
+
+        // `json.codifica(x)` e `json.decodifica(s)` (T117) são genéricas:
+        // não passam pela conferência por assinatura.
+        if let Callee::Module {
+            module,
+            name: funcao,
+        } = &callee
+            && module == "json"
+        {
+            let funcao = funcao.clone();
+            return self.check_json(*loc, &funcao, arg_exps, None);
+        }
+        // `teste.igual(a, b)` e `teste.confere(c[, mensagem])` (T188).
+        if let Callee::Module { module, name: funcao } = &callee
+            && module == crate::capabilities::TESTE
+            && matches!(funcao.as_str(), "igual" | "confere")
+        {
+            let funcao = funcao.clone();
+            return self.check_teste(*loc, &funcao, arg_exps);
+        }
 
         let mut typed_args = Vec::with_capacity(arg_exps.len());
         let mut ok = true;
@@ -4797,6 +6694,13 @@ valor precisam de nomes diferentes.",
         // espírito de `check_assign`): passar um array/map/record a uma
         // função é uso mutável sob `&mut`.
         let mut seen_composite_roots: Vec<String> = Vec::new();
+        // O receptor de um método de record (T115) também sai por `&mut`:
+        // `p.combina(p)` é o mesmo empréstimo duplo de `f(p, p)`.
+        if let Callee::RecordMethod { recv, .. } = &callee
+            && let Some(raiz) = raiz_tipada(recv)
+        {
+            seen_composite_roots.push(raiz);
+        }
         for (arg_exp, typed_arg) in arg_exps.iter().zip(&typed_args) {
             if !is_composite(&typed_arg.ty) {
                 continue;
@@ -5236,10 +7140,15 @@ valor precisam de nomes diferentes.",
         variant: &str,
         args: &[Exp],
     ) -> Option<TypedExp> {
-        let Some(Type::Sum { variants, .. }) = self.enums.get(enum_name).cloned() else {
+        // O enum deste módulo ou, com `modulo.Variante` (T174), o de um
+        // importado.
+        let Some(enum_ty @ Type::Sum { .. }) = self.enum_declarado(enum_name) else {
             // `variant_owner` só aponta para enum aceito; se ele sumiu, o
             // erro que o tirou de lá já foi reportado.
             return None;
+        };
+        let Type::Sum { variants, .. } = &enum_ty else {
+            unreachable!("conferido acima")
         };
         let (_, fields) = variants.iter().find(|(n, _)| n == variant)?;
         let fields = fields.clone();
@@ -5291,14 +7200,13 @@ valor precisam de nomes diferentes.",
 
         // Go-to-definition (T49) sobre a construção salta para o `enum`, que
         // é onde a variante está escrita.
-        if let Some(&def_loc) = self.enum_def_locs.get(enum_name) {
-            let ty = self.enums[enum_name].clone();
-            self.record_use(loc, def_loc, variant, &ty);
+        if let Some(onde) = self.onde_do_tipo(enum_name) {
+            self.registra_uso(loc, onde, variant, type_name(&enum_ty));
         }
 
         Some(TypedExp {
             loc,
-            ty: self.enums[enum_name].clone(),
+            ty: enum_ty.clone(),
             kind: TypedExpKind::VariantLit {
                 enum_name: enum_name.to_string(),
                 variant: variant.to_string(),
@@ -5325,7 +7233,7 @@ valor precisam de nomes diferentes.",
         };
         // Chamada crua, sem passar por `adjust_to_one` — é justamente a
         // aridade completa que interessa aqui.
-        let (inner, rettypes) = self.check_call(call_loc, exp, args)?;
+        let (inner, rettypes) = self.check_call(call_loc, exp, args, None)?;
         let Some(ty) = rettypes.get(index).cloned() else {
             self.error(
                 loc,
@@ -5425,6 +7333,59 @@ fn is_numeric(ty: &Type) -> bool {
     matches!(ty, Type::Integer | Type::Float)
 }
 
+/// Os nomes de tipo da linguagem que não são palavra reservada (T146): um
+/// record ou enum com um deles esconderia o tipo.
+const TIPOS_DA_LINGUAGEM: &[&str] = &["decimal", "data", "data_hora"];
+
+fn nome_de_tipo_da_linguagem(nome: &str, declaracao: &str) -> String {
+    format!("'{nome}' é o nome de um tipo da linguagem; escolha outro nome de {declaracao}.")
+}
+
+/// O lugar espera um `decimal` (ou `decimal?`): um literal ali é decimal.
+fn espera_decimal(context: Option<&Type>) -> bool {
+    match context {
+        Some(Type::Decimal) => true,
+        Some(Type::Option { base }) => **base == Type::Decimal,
+        _ => false,
+    }
+}
+
+/// `1`, `2.5` ou `-2.5`, como escritos no fonte.
+fn eh_literal_numerico(exp: &Exp) -> bool {
+    match exp {
+        Exp::ExpInteger { .. } | Exp::ExpFloat { .. } => true,
+        Exp::ExpUnop { op, exp, .. } => op == "-" && eh_literal_numerico(exp),
+        _ => false,
+    }
+}
+
+/// O lugar espera `data` ou `data_hora` (ou o opcional): uma string ali é
+/// um literal de data (T147).
+fn espera_data(context: Option<&Type>) -> Option<Type> {
+    match context {
+        Some(t @ (Type::Data | Type::DataHora)) => Some(t.clone()),
+        Some(Type::Option { base }) if matches!(**base, Type::Data | Type::DataHora) => {
+            Some((**base).clone())
+        }
+        _ => None,
+    }
+}
+
+/// O primeiro tipo sem braço no `value` que aparece em `ty`, mesmo dentro de
+/// composto: `decimal` (T146), `data` e `data_hora` (T147).
+fn tipo_sem_value(ty: &Type) -> Option<&'static str> {
+    match ty {
+        Type::Decimal => Some("decimal"),
+        Type::Data => Some("data"),
+        Type::DataHora => Some("data_hora"),
+        Type::Array { elem } => tipo_sem_value(elem),
+        Type::Map { keys, values } => tipo_sem_value(keys).or_else(|| tipo_sem_value(values)),
+        Type::Option { base } => tipo_sem_value(base),
+        Type::Record { fields, .. } => fields.iter().find_map(|(_, t)| tipo_sem_value(t)),
+        _ => None,
+    }
+}
+
 /// `true` para os tipos passados por `&mut` no Rust gerado (T29): um
 /// parâmetro composto aceita `xs[i] = v`, e passá-lo a outra função é uso
 /// mutável (`check_call` insere seu `DeclId` em `assigned`). Consulta apenas
@@ -5522,9 +7483,14 @@ fn erro_de_membro(exportado: &ModuloExportado, local_name: &str, name: &str) -> 
 }
 
 fn requalify_rettype(rettype: &Type, module: &str) -> Type {
-    let Type::Opaque { name, .. } = rettype else {
+    let Type::Opaque { name, rust_path, .. } = rettype else {
         return rettype.clone();
     };
+    // T176: já completo, é o tipo de outra capability
+    // (`arquivos.serve(...): web.Resposta`).
+    if !rust_path.is_empty() {
+        return rettype.clone();
+    }
     let capability =
         crate::capabilities::lookup_module(module).expect("módulo já resolvido pelo chamador");
     let opaque = capability
@@ -5535,6 +7501,32 @@ fn requalify_rettype(rettype: &Type, module: &str) -> Type {
         module: module.to_string(),
         name: opaque.titan_name.to_string(),
         rust_path: opaque.rust_path.to_string(),
+    }
+}
+
+/// Por que um tipo não cabe numa variável de módulo (T126), ou `None` se
+/// cabe. O estado do programa é copiado antes de cada requisição que o usa
+/// (para voltar atrás se ela falhar, F2), e um tipo opaco (um `DataFrame`)
+/// nem sempre tem cópia; função não é valor nesta fase (D7).
+fn fora_do_estado(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Function { .. } => Some("uma função".to_string()),
+        Type::Opaque { .. } => Some(format!("um {} (tipo opaco)", type_name(ty))),
+        Type::Array { elem } | Type::Option { base: elem } => fora_do_estado(elem),
+        Type::Map { keys, values } => fora_do_estado(keys).or_else(|| fora_do_estado(values)),
+        _ => None,
+    }
+}
+
+/// A variável na raiz de uma expressão-lugar já tipada — `p` em
+/// `p.itens[1]`. `None` quando a expressão não nasce de um nome (uma
+/// chamada, um literal): aí o `&mut` recai sobre um temporário (T115).
+fn raiz_tipada(exp: &TypedExp) -> Option<String> {
+    match &exp.kind {
+        TypedExpKind::Var(nome) | TypedExpKind::ModVar(nome) => Some(nome.clone()),
+        TypedExpKind::Field { base, .. } | TypedExpKind::Index { base, .. } => raiz_tipada(base),
+        TypedExpKind::LeRelacao { exp, .. } => raiz_tipada(exp),
+        _ => None,
     }
 }
 
@@ -5787,6 +7779,9 @@ pub fn type_name(ty: &Type) -> String {
         Type::Boolean => "boolean".to_string(),
         Type::Integer => "integer".to_string(),
         Type::Float => "float".to_string(),
+        Type::Decimal => "decimal".to_string(),
+        Type::Data => "data".to_string(),
+        Type::DataHora => "data_hora".to_string(),
         Type::String => "string".to_string(),
         Type::Value => "value".to_string(),
         Type::Function { .. } => "function".to_string(),
@@ -5797,31 +7792,156 @@ pub fn type_name(ty: &Type) -> String {
         // `Exp`, não da lista de variantes que o usuário já escreveu.
         Type::Sum { name, .. } => name.clone(),
         Type::Option { base } => format!("{}?", type_name(base)),
+        Type::Relacao { base } => type_name(base),
+        Type::Consulta { modelo, grupos } if grupos.is_empty() => format!("consulta de {modelo}"),
+        Type::Consulta { modelo, grupos } => {
+            format!("consulta de {modelo} agrupada por {}", grupos.join(", "))
+        }
         Type::Opaque { module, name, .. } => format!("{}.{}", module, name),
     }
+}
+
+/// O tipo como o editor o mostra: [`type_name`], e a assinatura inteira de
+/// uma função.
+pub fn texto_do_tipo(ty: &Type) -> String {
+    let Type::Function { params, rettypes } = ty else {
+        return type_name(ty);
+    };
+    let lista = |tipos: &[Type]| tipos.iter().map(type_name).collect::<Vec<_>>().join(", ");
+    match rettypes.as_slice() {
+        [] | [Type::Nil] => format!("({})", lista(params)),
+        [um] => format!("({}): {}", lista(params), type_name(um)),
+        varios => format!("({}): ({})", lista(params), lista(varios)),
+    }
+}
+
+/// A posição do `Nome` em `modulo.Nome`, a partir da do começo.
+fn depois_do_ponto(loc: Loc, modulo: &str) -> Loc {
+    Loc { line: loc.line, col: loc.col + modulo.chars().count() + 1 }
 }
 
 /// Roda as duas passadas sobre `program`, devolvendo o `Checker` já
 /// preenchido (erros, `uses`, `scopes` e a AST tipada parcial) — [`check`] e
 /// [`check_partial`] são as duas formas de consumir esse resultado.
-fn run(program: &Program, contexto: Contexto) -> (Checker, TypedProgram) {
+fn run(program: &Program, contexto: Contexto) -> (Checker, TypedProgram, Program) {
     let mut checker = Checker::new();
     checker.exports = contexto.exports;
     checker.principal = contexto.principal;
+    checker.de_teste = contexto.de_teste;
 
-    // Records primeiro (T29): uma função pode receber um record declarado
+    // `modelo` (T148): o record de cada um entra no programa antes de tudo,
+    // e o resto do checker o vê como qualquer record.
+    let (expandido, erros) = modelo::expande(program, &checker.exports);
+    for (loc, mensagem) in erros {
+        checker.error(loc, mensagem);
+    }
+    let program = &expandido;
+
+    // Imports antes de tudo (T118): o campo de um record pode ter o tipo de
+    // um record de outro módulo (`itens: {modelos.Item}`), e os records são
+    // resolvidos antes das assinaturas. Até a T117 o import vinha junto das
+    // assinaturas, e esse campo dava "módulo não foi importado".
+    let e_import = |node: &&TopLevel| matches!(node, TopLevel::TopLevelImport { .. });
+    for node in program.iter().filter(e_import) {
+        checker.collect_signature(node);
+    }
+    // Records depois (T29): uma função pode receber um record declarado
     // mais adiante no arquivo.
     checker.collect_records(program);
-    for node in program {
+    // Os metadados dos modelos (T148), com os tipos dos campos resolvidos.
+    checker.conferir_modelos(program);
+    for node in program.iter().filter(|n| !e_import(n)) {
         checker.collect_signature(node);
+    }
+    // Variáveis de módulo (T126): o valor inicial pode chamar qualquer
+    // função do módulo, e os corpos podem ler qualquer variável.
+    for node in program {
+        checker.collect_module_var(node);
     }
 
     checker.check_has_main(program);
 
+    // As funções e o template de cada componente (T148): ali, um campo
+    // `privado` de modelo não existe, porque o navegador não o recebe.
+    let mut do_componente: HashMap<String, String> = HashMap::new();
+    for node in program {
+        if let TopLevel::TopLevelComponente(c) = node {
+            do_componente.insert(c.instancia.clone(), c.nome.clone());
+            do_componente.insert(ast::Componente::nome_do_render(&c.nome), c.nome.clone());
+        }
+    }
     let mut typed_program = Vec::with_capacity(program.len());
     for node in program {
+        checker.em_componente = match node {
+            TopLevel::TopLevelFunc { name, .. } => do_componente.get(name).cloned(),
+            TopLevel::TopLevelMethod { class, .. } | TopLevel::TopLevelStatic { class, .. } => {
+                do_componente.get(class).cloned()
+            }
+            _ => None,
+        };
         if let Some(typed) = checker.check_toplevel(node) {
             typed_program.push(typed);
+        }
+        checker.em_componente = None;
+    }
+    // As rotas (T129) só precisam das assinaturas, mas vão no fim: o
+    // codegen as emite depois das funções.
+    if let Some(rotas) = checker.check_rotas(program) {
+        typed_program.push(rotas);
+    }
+    if let Some(tarefas) = checker.check_tarefas(program) {
+        typed_program.push(tarefas);
+    }
+
+    // Efeitos (T116): só dá para calcular com o módulo inteiro tipado — uma
+    // função pode chamar outra declarada mais adiante.
+    let inferidos = crate::efeitos::inferir(&mut typed_program, &checker.exports);
+    for ((record, nome), efeitos) in inferidos.metodos {
+        if let Some(metodo) = checker
+            .metodos
+            .get_mut(&record)
+            .and_then(|ms| ms.get_mut(&nome))
+        {
+            metodo.efeitos = efeitos;
+        }
+    }
+    checker.efeitos_funcs = inferidos.funcs;
+    // As rotas que escrevem no banco (T152): só com os efeitos prontos.
+    checker.confere_escritas(&mut typed_program);
+    // A página de erro (T166) roda fora da requisição: só com os efeitos.
+    checker.confere_pagina_de_erro(&typed_program);
+    checker.confere_usuario(&typed_program);
+    checker.confere_tarefas(&typed_program);
+    // As regras do estado (T126), que só se conferem com os efeitos prontos.
+    for recusa in crate::efeitos::conferir(&typed_program, &checker.exports) {
+        checker.error(recusa.loc, recusa.mensagem);
+    }
+    // Componentes (T135): as funções rodam no navegador, a cada evento, e o
+    // construtor roda no render — nenhum dos dois pode esperar, falhar ou
+    // mexer no estado do módulo do servidor.
+    for node in program {
+        let TopLevel::TopLevelComponente(componente) = node else {
+            continue;
+        };
+        for top in &typed_program {
+            if let TypedTopLevel::Method { loc, record, name, estatico, inferido, .. } = top
+                && *record == componente.instancia
+                && let Some(predicado) = inferido.efeitos.predicado()
+            {
+                let o_que = if *estatico {
+                    "o valor inicial de um estado".to_string()
+                } else {
+                    format!("a função '{name}'")
+                };
+                checker.error(
+                    *loc,
+                    format!(
+                        "no componente '{}', {o_que} {predicado}: um componente só calcula e \
+                         desenha. Busque os dados no controlador e passe-os como props.",
+                        componente.nome
+                    ),
+                );
+            }
         }
     }
 
@@ -5831,23 +7951,11 @@ fn run(program: &Program, contexto: Contexto) -> (Checker, TypedProgram) {
     let global_scope = ScopeSnapshot {
         start: Loc { line: 1, col: 1 },
         end: checker.last_loc,
-        symbols: checker
-            .st
-            .visible_symbols()
-            .into_iter()
-            .map(|(name, symbol)| ScopedSymbol {
-                module: match &symbol.kind {
-                    SymbolKind::Module { name } => Some(name.clone()),
-                    _ => None,
-                },
-                type_name: type_name(&symbol.ty),
-                name,
-            })
-            .collect(),
+        symbols: checker.st.do_arquivo().map(ScopedSymbol::de).collect(),
     };
     checker.scopes.push(global_scope);
 
-    (checker, typed_program)
+    (checker, typed_program, expandido)
 }
 
 /// O que um módulo de usuário oferece a quem o importa, extraído do
@@ -5863,11 +7971,24 @@ fn run(program: &Program, contexto: Contexto) -> (Checker, TypedProgram) {
 /// fronteira C (ADR 0025) atravessar duas vezes sem que a T81 tenha dito
 /// como. Fica local ao módulo que a declarou, como a `local function`.
 fn exportacoes_de(checker: &Checker, program: &Program) -> ModuloExportado {
-    let mut exportado = ModuloExportado::default();
+    let nomes = checker.record_def_locs.iter().chain(&checker.enum_def_locs).map(|(n, l)| (n.clone(), *l));
+    let mut exportado = ModuloExportado {
+        onde: Posicoes { nomes: nomes.collect(), campos: checker.field_def_locs.clone() },
+        metodos: checker.metodos.clone(),
+        efeitos: checker.efeitos_funcs.clone(),
+        regras: checker.regras.clone(),
+        modelos: checker.modelos.clone(),
+        ..ModuloExportado::default()
+    };
 
     for node in program {
         match node {
-            TopLevel::TopLevelFunc { islocal, name, .. } => {
+            TopLevel::TopLevelFunc {
+                islocal,
+                name,
+                params,
+                ..
+            } => {
                 if *islocal {
                     exportado.locais.insert(name.clone());
                     continue;
@@ -5878,10 +7999,15 @@ fn exportacoes_de(checker: &Checker, program: &Program) -> ModuloExportado {
                 // se fosse dele.
                 if let Some(Symbol {
                     ty: ty @ Type::Function { .. },
+                    def_loc,
                     ..
                 }) = checker.st.find_symbol(name)
                 {
+                    exportado.onde.nomes.insert(name.clone(), *def_loc);
                     exportado.funcs.insert(name.clone(), ty.clone());
+                    exportado
+                        .parametros
+                        .insert(name.clone(), params.iter().map(|p| p.name.clone()).collect());
                 }
             }
             TopLevel::TopLevelForeignFunc { name, .. } => {
@@ -5904,7 +8030,11 @@ fn exportacoes_de(checker: &Checker, program: &Program) -> ModuloExportado {
             TopLevel::TopLevelImport { .. }
             | TopLevel::TopLevelVar { .. }
             | TopLevel::TopLevelMethod { .. }
-            | TopLevel::TopLevelStatic { .. } => {}
+            | TopLevel::TopLevelStatic { .. }
+            | TopLevel::TopLevelRotas(_)
+            | TopLevel::TopLevelTarefas(_)
+            | TopLevel::TopLevelComponente(_)
+            | TopLevel::TopLevelModelo(_) => {}
         }
     }
 
@@ -5923,6 +8053,9 @@ pub struct Contexto {
     /// Se este módulo é o principal do programa — o único de quem se exige
     /// uma `main`.
     pub principal: bool,
+    /// Se é um módulo de `testes/` (T188): só ele importa a capability
+    /// `teste`.
+    pub de_teste: bool,
 }
 
 impl Contexto {
@@ -5931,6 +8064,7 @@ impl Contexto {
         Contexto {
             exports,
             principal: true,
+            de_teste: false,
         }
     }
 
@@ -5940,6 +8074,15 @@ impl Contexto {
         Contexto {
             exports,
             principal: false,
+            de_teste: false,
+        }
+    }
+
+    /// O contexto de um módulo de `testes/` (T188).
+    pub fn de_teste(exports: Exportacoes) -> Self {
+        Contexto {
+            de_teste: true,
+            ..Contexto::importado(exports)
         }
     }
 }
@@ -5949,6 +8092,7 @@ impl Default for Contexto {
         Contexto {
             exports: Exportacoes::new(),
             principal: true,
+            de_teste: false,
         }
     }
 }
@@ -5975,39 +8119,37 @@ pub fn check_com(
     program: &Program,
     contexto: Contexto,
 ) -> Result<(CheckedProgram, ModuloExportado), Vec<CheckError>> {
-    let (checker, typed_program) = run(program, contexto);
+    let (checado, exportado, erros) = check_tudo(program, contexto);
+    if erros.is_empty() { Ok((checado, exportado)) } else { Err(erros) }
+}
 
-    if checker.errors.is_empty() {
-        let exportado = exportacoes_de(&checker, program);
-        Ok((
-            CheckedProgram {
-                program: typed_program,
-                uses: checker.uses,
-                scopes: checker.scopes,
-                warnings: checker.warnings,
-            },
-            exportado,
-        ))
-    } else {
-        Err(checker.errors)
-    }
+/// [`check_com`] que devolve o que deu para tipar junto dos erros: o editor
+/// (T191) mostra os tipos e completa num programa que ainda não compila.
+pub fn check_tudo(program: &Program, contexto: Contexto) -> (CheckedProgram, ModuloExportado, Vec<CheckError>) {
+    let (checker, typed_program, expandido) = run(program, contexto);
+    let exportado = exportacoes_de(&checker, &expandido);
+    let checado = CheckedProgram {
+        program: typed_program,
+        uses: checker.uses,
+        scopes: checker.scopes,
+        warnings: checker.warnings,
+        metodos: checker.metodos,
+        rotas_usadas: checker.rotas_usadas,
+        tarefas_usadas: checker.tarefas_usadas,
+        traducoes_usadas: checker.traducoes_usadas,
+        provedores_usados: checker.provedores_usados,
+        formularios_usados: checker.formularios_usados,
+    };
+    (checado, exportado, checker.errors)
 }
 
 /// Mesma análise de [`check`], mas devolve os índices colaterais (`uses`,
 /// `scopes`) **mesmo quando o programa tem erro de tipo** — o autocomplete
 /// de membro (T50) precisa resolver o tipo de um receptor (`df` em `df.`)
 /// justamente quando o buffer remendado ainda não tipa por completo (ex.:
-/// `data.titan_lsp_cursor()` não existe no módulo, um erro esperado). Não
-/// tem uso para `TypedProgram` nem para os erros — quem chama já sabe que o
-/// buffer é sintético e não vai reportá-los.
+/// `data.titan_lsp_cursor()` não existe no módulo, um erro esperado).
 pub fn check_partial(program: &Program) -> CheckedProgram {
-    let (checker, typed_program) = run(program, Contexto::default());
-    CheckedProgram {
-        program: typed_program,
-        uses: checker.uses,
-        scopes: checker.scopes,
-        warnings: checker.warnings,
-    }
+    check_tudo(program, Contexto::default()).0
 }
 
 /// Módulos importados por `import` no programa (T43), na ordem em que
@@ -6038,6 +8180,38 @@ mod tests {
     use crate::ast::Decl;
     use crate::lexer::lex;
     use crate::parser::parse;
+
+    #[test]
+    fn t135_componente_e_um_tipo_e_suas_funcoes_nao_tem_efeitos() {
+        // As props tipam o literal como um record; o estado não entra nele.
+        let ok = "componente Cartao\n    prop titulo: string\n    prop n: integer  padrao 0\n    estado aberto: boolean = false\n    function alterna()\n        aberto = not aberto\n    end\nend\n\
+                  function pagina(): Cartao\n    return {titulo = \"x\"}\nend\n\
+                  function main(args: {string}): integer\n    local c = pagina()\n    print(c.titulo)\n    return 0\nend\n";
+        check_source(ok).unwrap_or_else(|e| panic!("esperava sucesso: {e:?}"));
+
+        let errado = "componente Cartao\n    prop titulo: string\nend\n\
+                      function pagina(): Cartao\n    return {titulo = 1, aberto = true}\nend\n\
+                      function main(args: {string}): integer\n    return 0\nend\n";
+        let erros = check_source(errado).expect_err("props erradas");
+        let textos: Vec<&str> = erros.iter().map(|e| e.message.as_str()).collect();
+        assert!(textos.iter().any(|m| m.contains("titulo")), "{textos:?}");
+        assert!(textos.iter().any(|m| m.contains("aberto")), "{textos:?}");
+
+        let com_efeito = "import tempo\nlocal total: integer = 0\n\
+                          componente Relogio\n    estado n: integer = tempo.duracao_ms(\"1s\")\n\
+                          \x20   function conta()\n        total = total + 1\n    end\n\
+                          \x20   function espera()\n        tempo.esperar(1)\n    end\nend\n\
+                          function main(args: {string}): integer\n    return 0\nend\n";
+        let erros = check_source(com_efeito).expect_err("efeitos");
+        let textos: Vec<String> = erros.iter().map(|e| format!("{}:{} {}", e.loc.line, e.loc.col, e.message)).collect();
+        for esperado in [
+            "o valor inicial de um estado é falível",
+            "a função 'conta' usa o estado do módulo",
+            "a função 'espera' é assíncrona",
+        ] {
+            assert!(textos.iter().any(|m| m.contains(esperado)), "faltou {esperado}: {textos:?}");
+        }
+    }
 
     fn check_source(source: &str) -> Result<TypedProgram, Vec<CheckError>> {
         let tokens =
@@ -7550,6 +9724,7 @@ end"#;
                 loc,
                 name: "Ponto".to_string(),
                 fields: vec![],
+                regras: vec![],
             },
             TopLevel::TopLevelFunc {
                 loc,
@@ -8233,7 +10408,8 @@ end"#;
     }
 
     #[test]
-    fn hash_de_map_produz_erro() {
+    fn hash_de_map_da_o_numero_de_entradas() {
+        // Até a T117 era erro; desde a T118 `#m` é integer.
         let loc = Loc { line: 1, col: 1 };
         let program: Program = vec![TopLevel::TopLevelFunc {
             loc,
@@ -8286,11 +10462,17 @@ end"#;
                 ],
             },
         }];
-        let errs = check(&program).unwrap_err();
-        assert!(
-            errs.iter()
-                .any(|e| e.message.contains("`#` espera um array ou string"))
-        );
+        let checked = check(&program).expect("`#` sobre map tipa desde a T118");
+        let TypedTopLevel::Func { body, .. } = &checked.program[0] else {
+            panic!("esperava a função main");
+        };
+        let TypedStat::Block { stats, .. } = body.as_ref() else {
+            panic!("esperava bloco");
+        };
+        let TypedStat::Return { exps, .. } = &stats[1] else {
+            panic!("esperava return");
+        };
+        assert_eq!(exps[0].ty, Type::Integer);
     }
 
     #[test]
@@ -11043,7 +13225,7 @@ end"#;
 
         assert_eq!(
             errs[0].message,
-            "o módulo 'sumido' não existe; capabilities: data, texto, io; \
+            "o módulo 'sumido' não existe; capabilities: data, texto, io, tempo, decimal, json, web, sessao, senha, token, limite, arquivos, email, cache, idioma, formata, oidc; \
              declarados no manifesto: lexer."
         );
     }
@@ -11058,7 +13240,7 @@ end"#;
 
         assert_eq!(
             errs[0].message,
-            "capability 'sumido' não existe; disponíveis: data, texto, io."
+            "capability 'sumido' não existe; disponíveis: data, texto, io, tempo, decimal, json, web, sessao, senha, token, limite, arquivos, email, cache, idioma, formata, oidc."
         );
     }
 
@@ -11296,5 +13478,1583 @@ end
         assert!(sistema.func("abs").is_none());
         assert!(sistema.locais.contains("abs"));
         assert!(sistema.func("modulo").is_some());
+    }
+
+    // ---- T115: métodos de record -------------------------------------
+
+    const T115_CONTA: &str = concat!(
+        "record Conta\n    saldo: integer\nend\n",
+        "function Conta.nova(): Conta\n    return {saldo = 0}\nend\n",
+        "function Conta:depositar(v: integer)\n    self.saldo = self.saldo + v\nend\n",
+    );
+
+    fn t115_erros(corpo_extra: &str) -> String {
+        let fonte = format!(
+            "{T115_CONTA}{corpo_extra}\nfunction main(args: {{string}}): integer\n    return 0\nend"
+        );
+        mensagens(&check_source(&fonte).expect_err("esperava erro de tipo"))
+    }
+
+    fn t115_erros_no_main(corpo_main: &str) -> String {
+        let fonte = format!(
+            "{T115_CONTA}function main(args: {{string}}): integer\n{corpo_main}\n    return 0\nend"
+        );
+        mensagens(&check_source(&fonte).expect_err("esperava erro de tipo"))
+    }
+
+    #[test]
+    fn t115_metodo_e_funcao_associada_viram_typed_method() {
+        let fonte = format!(
+            "{T115_CONTA}function main(args: {{string}}): integer\n\
+             \x20   local c = Conta.nova()\n    c.depositar(3)\n    return c.saldo\nend"
+        );
+        let programa = check_source(&fonte).expect("deveria tipar");
+        let metodos: Vec<(&str, bool, usize)> = programa
+            .iter()
+            .filter_map(|t| match t {
+                TypedTopLevel::Method {
+                    name,
+                    estatico,
+                    params,
+                    ..
+                } => Some((name.as_str(), *estatico, params.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(metodos, vec![("nova", true, 0), ("depositar", false, 1)]);
+    }
+
+    #[test]
+    fn t115_chamada_de_metodo_resolve_para_record_method() {
+        let fonte = format!(
+            "{T115_CONTA}function main(args: {{string}}): integer\n\
+             \x20   local c = Conta.nova()\n    c:depositar(3)\n    return 0\nend"
+        );
+        let programa = check_source(&fonte).expect("deveria tipar");
+        let main = programa
+            .iter()
+            .find_map(|t| match t {
+                TypedTopLevel::Func { name, body, .. } if name == "main" => Some(body),
+                _ => None,
+            })
+            .expect("main");
+        let texto = format!("{main:?}");
+        assert!(texto.contains("Static { record: \"Conta\", name: \"nova\" }"), "{texto}");
+        assert!(texto.contains("RecordMethod"), "{texto}");
+    }
+
+    #[test]
+    fn t115_record_inexistente_enum_e_campo_dao_erros_distintos() {
+        assert!(t115_erros("function X:f()\nend").contains("record 'X' não foi declarado"));
+        assert!(
+            t115_erros("enum Cor\n    Azul\nend\nfunction Cor:f()\nend")
+                .contains("'Cor' é um enum")
+        );
+        assert!(
+            t115_erros("function Conta:saldo(): integer\n    return 1\nend")
+                .contains("já tem um campo 'saldo'")
+        );
+    }
+
+    #[test]
+    fn t115_metodo_duplicado_e_self_como_parametro_sao_erro() {
+        assert!(
+            t115_erros("function Conta.depositar()\nend").contains("já tem um método 'depositar'")
+        );
+        assert!(
+            t115_erros("function Conta:f(self: integer)\nend")
+                .contains("'self' é o nome do receptor")
+        );
+    }
+
+    #[test]
+    fn t115_forma_de_chamada_errada_aponta_a_certa() {
+        assert!(
+            t115_erros_no_main("    local c = Conta.nova()\n    c.nova()")
+                .contains("chame como 'Conta.nova(...)'")
+        );
+        assert!(
+            t115_erros_no_main("    Conta.depositar(1)").contains("chame como 'valor.depositar(...)'")
+        );
+        assert!(
+            t115_erros_no_main("    local c = Conta.nova()\n    c.sacar(1)")
+                .contains("o record 'Conta' não tem método 'sacar'")
+        );
+        assert!(
+            t115_erros_no_main("    local c = Conta.nova()\n    c.saldo()")
+                .contains("'saldo' é um campo de 'Conta', não um método")
+        );
+    }
+
+    #[test]
+    fn t115_receptor_conta_no_emprestimo_duplo() {
+        let fonte = concat!(
+            "record P\n    x: integer\nend\n",
+            "function P:soma(o: P): integer\n    return self.x + o.x\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local p: P = {x = 1}\n    return p.soma(p)\nend",
+        );
+        let erros = mensagens(&check_source(fonte).expect_err("esperava erro"));
+        assert!(erros.contains("duas vezes na mesma chamada"), "{erros}");
+    }
+
+    #[test]
+    fn t115_atribuir_self_inteiro_e_erro_e_campo_e_aceito() {
+        assert!(
+            t115_erros("function Conta:zera()\n    self = {saldo = 0}\nend")
+                .contains("parâmetro composto 'self' inteiro")
+        );
+        let fonte = format!(
+            "{T115_CONTA}function main(args: {{string}}): integer\n    return 0\nend"
+        );
+        assert!(check_source(&fonte).is_ok());
+    }
+
+    #[test]
+    fn t115_hover_sobre_o_nome_do_metodo_na_chamada() {
+        let fonte = format!(
+            "{T115_CONTA}function main(args: {{string}}): integer\n\
+             \x20   local c = Conta.nova()\n    c.depositar(3)\n    return 0\nend"
+        );
+        let tokens = lex(&fonte).unwrap();
+        let program = parse(&tokens).unwrap();
+        let checado = check(&program).expect("deveria tipar");
+        let usos: Vec<&SymbolUse> = checado
+            .uses
+            .iter()
+            .filter(|u| u.name == "depositar")
+            .collect();
+        // A declaração e a chamada, ambas apontando para a declaração.
+        assert_eq!(usos.len(), 2, "{usos:?}");
+        assert!(usos.iter().all(|u| u.def_loc == usos[0].def_loc));
+        assert_eq!(usos[0].type_name, "(integer)");
+    }
+
+    #[test]
+    fn t115_metodos_entram_nos_exports_do_modulo() {
+        let tokens = lex(T115_CONTA).unwrap();
+        let program = parse(&tokens).unwrap();
+        let (_, exportado) =
+            check_com(&program, Contexto::importado(Exportacoes::new())).expect("deveria tipar");
+        let metodos = exportado.metodos.get("Conta").expect("métodos de Conta");
+        assert!(metodos["nova"].estatico);
+        assert!(!metodos["depositar"].estatico);
+    }
+
+    // ---- T117: JSON --------------------------------------------------
+
+    fn t117_erros(corpo_main: &str, extra: &str) -> String {
+        let fonte = format!(
+            "import json\nimport data\n{extra}function main(args: {{string}}): integer\n{corpo_main}\n    return 0\nend"
+        );
+        mensagens(&check_source(&fonte).expect_err("esperava erro de tipo"))
+    }
+
+    #[test]
+    fn t117_codifica_e_decodifica_tipam() {
+        let fonte = concat!(
+            "import json\n",
+            "enum Cor\n    Azul\n    Rgb(integer, integer, integer)\nend\n",
+            "record P\n    nome: string\n    cores: {Cor}\n    extra: {string: integer}\n    obs: string?\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local p: P = {nome = \"a\", cores = {Azul}, extra = {}, obs = nil}\n",
+            "    local s: string = json.codifica(p)\n",
+            "    local q = json.decodifica(s) as P\n",
+            "    local v = json.decodifica(\"[1]\") as {integer}\n",
+            "    return #q.nome + #v\n",
+            "end",
+        );
+        let programa = check_source(fonte).expect("deveria tipar");
+        let main = programa
+            .iter()
+            .find_map(|t| match t {
+                TypedTopLevel::Func {
+                    name, inferido, ..
+                } if name == "main" => Some(*inferido),
+                _ => None,
+            })
+            .unwrap();
+        // `decodifica` é falível, `codifica` não.
+        assert_eq!(main.efeitos, crate::efeitos::Efeitos::FALIVEL);
+    }
+
+    #[test]
+    fn t117_decodifica_sem_as_pede_o_tipo() {
+        assert!(
+            t117_erros("    local x = json.decodifica(\"1\")", "").contains(
+                "json.decodifica precisa do tipo de destino: escreva \
+                 'json.decodifica(texto) as T', com T o tipo que o JSON deve ter."
+            )
+        );
+    }
+
+    #[test]
+    fn t117_tipos_sem_forma_json_sao_recusados_com_o_motivo() {
+        let erros = t117_erros("    local v: value = 1 as value\n    print(json.codifica(v))", "");
+        assert!(erros.contains("json.codifica não aceita value"), "{erros}");
+        let erros = t117_erros(
+            "    local df = data.read_csv(\"x.csv\")\n    print(json.codifica(df))",
+            "",
+        );
+        assert!(erros.contains("tipo opaco 'data.DataFrame'"), "{erros}");
+        let erros = t117_erros(
+            "    local m: {boolean: integer} = {}\n    print(json.codifica(m))",
+            "",
+        );
+        assert!(erros.contains("chave de um map tem de ser string ou integer"), "{erros}");
+        let erros = t117_erros(
+            "    local r = json.decodifica(\"{}\") as R",
+            "record R\n    v: value\nend\n",
+        );
+        assert!(
+            erros.contains("json.decodifica não produz R: o campo 'v' de 'R'"),
+            "{erros}"
+        );
+    }
+
+    #[test]
+    fn t117_decodifica_exige_string_e_um_argumento() {
+        assert!(
+            t117_erros("    local x = json.decodifica(1) as integer", "")
+                .contains("esperado string, encontrado integer")
+        );
+        assert!(
+            t117_erros("    print(json.codifica(1, 2))", "")
+                .contains("'json.codifica' espera 1 argumento(s), mas recebeu 2")
+        );
+    }
+
+    // ---- correções encontradas na T117 -------------------------------
+
+    #[test]
+    fn record_com_array_de_record_enxerga_os_campos_em_qualquer_ordem() {
+        // Até a T117, `itens: {Item}` podia ser resolvido antes de `Item`
+        // (só o campo `Item` direto entrava na ordem topológica), e o
+        // resultado mudava com a ordem de um `HashMap`.
+        for _ in 0..8 {
+            let fonte = concat!(
+                "record Item\n    nome: string\nend\n",
+                "record Pedido\n    itens: {Item}\n    porNome: {string: Item}\n    principal: Item?\nend\n",
+                "function main(args: {string}): integer\n",
+                "    local p: Pedido = {itens = {{nome = \"a\"}}, porNome = {}, principal = nil}\n",
+                "    return #p.itens[1].nome\n",
+                "end",
+            );
+            check_source(fonte).expect("deveria tipar");
+        }
+    }
+
+    #[test]
+    fn campo_de_record_recursivo_por_composto_e_acessivel() {
+        let fonte = concat!(
+            "record No\n    valor: integer\n    filhos: {No}\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local n: No = {valor = 1, filhos = {{valor = 2, filhos = {}}}}\n",
+            "    return n.filhos[1].valor\n",
+            "end",
+        );
+        check_source(fonte).expect("deveria tipar");
+    }
+
+    #[test]
+    fn nil_e_valor_puro_entram_em_campo_opcional_do_literal() {
+        let fonte = concat!(
+            "record P\n    obs: string?\n    n: integer?\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local a: P = {obs = nil, n = 3}\n",
+            "    local b: P = {obs = \"x\", n = nil}\n",
+            "    return 0\n",
+            "end",
+        );
+        check_source(fonte).expect("deveria tipar");
+    }
+
+    // ---- T118: regras de validação -----------------------------------
+
+    fn t118_erro(record: &str) -> String {
+        let fonte = format!("{record}\nfunction main(args: {{string}}): integer\n    return 0\nend");
+        mensagens(&check_source(&fonte).expect_err("esperava erro de tipo"))
+    }
+
+    #[test]
+    fn t118_regra_incompativel_com_o_tipo_e_erro_de_compilacao() {
+        let casos = [
+            ("n: integer tamanho 1..3", "a regra 'tamanho' vale para string, array e map, e o campo 'n' de 'P' é integer."),
+            ("s: string tamanho 5..2", "'tamanho 5..2' no campo 's' de 'P': o mínimo passa do máximo."),
+            ("s: string minimo 1", "a regra 'minimo' vale para integer, float e decimal, e o campo 's' de 'P' é string."),
+            ("n: integer maximo 0.5", "o campo 'n' de 'P' é integer: 'maximo' tem de ser um inteiro."),
+            ("n: integer formato email", "a regra 'formato' vale para string, e o campo 'n' de 'P' é integer."),
+            ("s: string formato \"[a-\"", "a expressão regular \"[a-\" do campo 's' de 'P' não é válida."),
+            ("s: string um_de(\"a\", 1)", "o campo 's' de 'P' é string: 'um_de' só aceita strings."),
+            ("b: boolean um_de(true)", "a regra 'um_de' vale para string e integer, e o campo 'b' de 'P' é boolean."),
+            ("n: integer padrao \"x\"", "o 'padrao' do campo 'n' de 'P' tem de ser integer."),
+            ("n: integer padrao nil", "o 'padrao' do campo 'n' de 'P' tem de ser integer."),
+            ("n: integer minimo 1, padrao 0", "o 'padrao' do campo 'n' de 'P' não passa na regra 'minimo' do mesmo campo."),
+            ("s: string tamanho 2..3, padrao \"a\"", "o 'padrao' do campo 's' de 'P' não passa na regra 'tamanho' do mesmo campo."),
+            ("s: string um_de(\"a\"), padrao \"b\"", "o 'padrao' do campo 's' de 'P' não passa na regra 'um_de' do mesmo campo."),
+            ("v: {integer} padrao 1", "'padrao' vale para campo integer, float, decimal, string ou boolean (ou opcional deles), e o campo 'v' de 'P' é {integer}."),
+            ("n: integer minimo 1, minimo 2", "a regra 'minimo' aparece duas vezes no campo 'n' de 'P'."),
+        ];
+        for (campo, esperado) in casos {
+            let erros = t118_erro(&format!("record P\n    {campo}\nend\n"));
+            assert!(erros.contains(esperado), "{campo}: {erros}");
+        }
+    }
+
+    /// Enums que se citam não multiplicam o tamanho do tipo: antes, 14 deles
+    /// em cadeia (menos do que a AST do selfhost) não terminavam.
+    #[test]
+    fn enums_em_cadeia_nao_multiplicam_o_tipo() {
+        let mut fonte = String::from("enum E0\n    A0(integer)\nend\n");
+        for i in 1..40 {
+            let p = i - 1;
+            fonte.push_str(&format!("enum E{i}\n    A{i}(E{p}, E{p}, E{p})\n    B{i}(E{i}, E{p})\n    C{i}\nend\n"));
+            fonte.push_str(&format!("function f{i}(x: E{i}): E{p}\n    match x with\n        A{i}(a, b, c) then return b\n        B{i}(y, z) then return z\n        C{i} then return f{i}(x)\n    end\nend\n"));
+        }
+        fonte.push_str("function main(args: {string}): integer\n    return 0\nend\n");
+        let tokens = crate::lexer::lex(&fonte).unwrap_or_else(|e| panic!("{e:?}"));
+        let programa = crate::parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}"));
+        let inicio = std::time::Instant::now();
+        let r = check(&programa);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert!(inicio.elapsed() < std::time::Duration::from_secs(5), "{:?}", inicio.elapsed());
+    }
+
+    /// T177: o record de uma capability no literal, no tipo escrito e na
+    /// leitura; o campo opcional pode faltar, e o obrigatório, não.
+    #[test]
+    fn t177_record_de_capability() {
+        let erro = |corpo: &str| {
+            let fonte = format!(
+                "import email\nrecord Mensagem\n    n: integer\nend\n{corpo}\nfunction main(args: {{string}}): integer\n    return 0\nend\n"
+            );
+            let tokens = crate::lexer::lex(&fonte).unwrap_or_else(|e| panic!("{e:?}"));
+            let programa = crate::parser::parse(&tokens).unwrap_or_else(|e| panic!("{e:?}"));
+            check(&programa).err().map(|e| e.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join("\n"))
+        };
+        for certo in [
+            "function f(p: string): nil\n    email.envia({para = p, assunto = \"a\", texto = \"t\"})\nend",
+            "function f(p: string): nil\n    email.envia({para = p, assunto = \"a\", texto = \"t\", html = \"<p>\", responder_para = nil})\nend",
+            "function f(p: string): email.Mensagem\n    local m: email.Mensagem = {para = p, assunto = \"a\", texto = \"t\"}\n    m.assunto = \"b\" .. m.para\n    return m\nend\nfunction g(): nil\n    email.envia(f(\"x\"))\nend",
+        ] {
+            assert_eq!(erro(certo), None, "{certo}");
+        }
+        for (corpo, esperado) in [
+            ("function f(): nil\n    email.envia({para = \"p\", texto = \"t\"})\nend", "falta o campo 'assunto' no construtor de 'email.Mensagem'."),
+            ("function f(): nil\n    email.envia({para = \"p\", assunto = \"a\", texto = \"t\", cc = \"x\"})\nend", "campo 'cc' não existe no record 'email.Mensagem'."),
+            ("function f(): nil\n    email.envia({para = {\"p\"}, assunto = \"a\", texto = \"t\"})\nend", "não é possível usar `{...}` onde se espera string."),
+            ("function f(m: email.Carta): nil\nend", "o módulo 'email' não tem o tipo 'Carta'."),
+        ] {
+            assert_eq!(erro(corpo).as_deref(), Some(esperado), "{corpo}");
+        }
+        // O record do programa com o mesmo nome é outro tipo.
+        assert!(erro("function f(m: Mensagem): nil\n    email.envia(m)\nend").is_some_and(|e| e.contains("email.Mensagem")));
+    }
+
+    #[test]
+    fn t175_regras_de_arquivo_conferidas_na_compilacao() {
+        let erro = |campo: &str| {
+            let fonte =
+                format!("import web\nrecord R\n    {campo}\nend\nfunction main(args: {{string}}): integer\n    return 0\nend\n");
+            match crate::lexer::lex(&fonte).map(|t| crate::parser::parse(&t)) {
+                Ok(Ok(p)) => check(&p).err().map(|e| e.iter().map(|e| e.message.clone()).collect::<Vec<_>>().join("\n")),
+                outro => panic!("{outro:?}"),
+            }
+        };
+        for certo in [
+            "a: web.Arquivo   tamanho_maximo \"5 MB\", tipos \"image/png\", \"application/pdf\"",
+            "a: web.Arquivo?  tamanho_maximo \"500 KB\"",
+            "a: {web.Arquivo} tamanho 1..5, tipos \"text/plain\"",
+        ] {
+            assert_eq!(erro(certo), None, "{certo}");
+        }
+        for (campo, mensagem) in [
+            ("a: string tamanho_maximo \"5 MB\"", "a regra 'tamanho_maximo' vale para web.Arquivo (ou `web.Arquivo?` e `{web.Arquivo}`), e o campo 'a' de 'R' é string."),
+            ("a: integer tipos \"image/png\"", "a regra 'tipos' vale para web.Arquivo (ou `web.Arquivo?` e `{web.Arquivo}`), e o campo 'a' de 'R' é integer."),
+            ("a: web.Arquivo tamanho_maximo \"5\"", "o 'tamanho_maximo' do campo 'a' de 'R' é um inteiro com a unidade (B, KB, MB ou GB), como \"5 MB\", e não \"5\"."),
+            ("a: web.Arquivo tipos \"image/png\", \"image/png\"", "o tipo \"image/png\" aparece duas vezes em 'tipos' no campo 'a' de 'R'."),
+            ("a: web.Arquivo tamanho 1..2", "a regra 'tamanho' vale para string, array e map, e o campo 'a' de 'R' é web.Arquivo."),
+        ] {
+            assert_eq!(erro(campo).as_deref(), Some(mensagem), "{campo}");
+        }
+        let html = erro("a: web.Arquivo tipos \"text/html\"").expect("text/html");
+        assert!(html.starts_with("o tipo \"text/html\" em 'tipos' no campo 'a' de 'R' não é um dos que o servidor reconhece pelos bytes: image/png, "), "{html}");
+    }
+
+    #[test]
+    fn t118_regras_validas_em_opcional_float_array_e_map() {
+        let fonte = concat!(
+            "record P\n",
+            "    preco: float minimo 0, maximo 9.5, padrao 1\n",
+            "    email: string? formato email, padrao nil\n",
+            "    tags: {string} tamanho 0..3\n",
+            "    m: {string: integer} tamanho 1..2\n",
+            "    t: integer um_de(1, 2), padrao 2\n",
+            "end\n",
+            "function main(args: {string}): integer\n",
+            "    local p: P = {tags = {}, m = {}}\n",
+            "    return #p.validar()\n",
+            "end",
+        );
+        check_source(fonte).expect("deveria tipar");
+    }
+
+    #[test]
+    fn t118_validar_e_gerado_e_vale_por_aninhamento() {
+        let fonte = concat!(
+            "record Item\n    nome: string tamanho 1..5\nend\n",
+            "record Lista\n    itens: {Item}\nend\n",
+            "record Caixa\n    lista: Lista?\nend\n",
+            "record Solto\n    n: integer padrao 3\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local c: Caixa = {lista = nil}\n",
+            "    local s: Solto = {}\n",
+            "    return #c.validar() + s.n\n",
+            "end",
+        );
+        let programa = check_source(fonte).expect("deveria tipar");
+        let validaveis: Vec<&str> = programa
+            .iter()
+            .filter_map(|t| match t {
+                TypedTopLevel::Record {
+                    name,
+                    validavel: true,
+                    ..
+                } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(validaveis, vec!["Item", "Lista", "Caixa"]);
+        // `padrao` sozinho não pede `validar()`.
+        let erros = mensagens(
+            &check_source(&fonte.replace("#c.validar() + s.n", "#s.validar()"))
+                .expect_err("Solto não tem validar"),
+        );
+        assert!(erros.contains("não tem método 'validar'"), "{erros}");
+    }
+
+    #[test]
+    fn t118_validar_do_usuario_so_conflita_com_regra() {
+        let erros = t118_erro(
+            "record P\n    n: integer minimo 1\nend\nfunction P:validar(): integer\n    return 1\nend\n",
+        );
+        assert!(
+            erros.contains("o record 'P' tem regras de validação, e 'validar' é gerado pelo compilador"),
+            "{erros}"
+        );
+        let fonte = "record P\n    n: integer\nend\nfunction P:validar(): integer\n    return 1\nend\nfunction main(args: {string}): integer\n    return 0\nend";
+        check_source(fonte).expect("sem regra, 'validar' é do usuário");
+    }
+
+    #[test]
+    fn t118_padrao_preenche_o_campo_omitido_no_literal() {
+        let fonte = concat!(
+            "record P\n    n: integer padrao 2\n    f: float padrao 1\n    o: string? padrao \"x\"\n    s: string\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local p: P = {s = \"a\"}\n",
+            "    return p.n\n",
+            "end",
+        );
+        let programa = check_source(fonte).expect("deveria tipar");
+        let texto = format!("{programa:?}");
+        assert!(texto.contains("Integer(2)"), "{texto}");
+        assert!(texto.contains("Float(1.0)"), "{texto}");
+        assert!(texto.contains("SomeOf"), "o padrão de opcional vira Some: {texto}");
+        let erros = t118_erro("record P\n    n: integer\nend\nfunction f(): P\n    return {}\nend\n");
+        assert!(erros.contains("falta o campo 'n'"), "{erros}");
+    }
+
+    #[test]
+    fn t118_tamanho_de_map_com_cerquilha() {
+        let fonte = "function main(args: {string}): integer\n    local m: {string: integer} = {}\n    m[\"a\"] = 1\n    return #m\nend";
+        check_source(fonte).expect("`#` vale sobre map desde a T118");
+    }
+
+    // ---- T126: variáveis de módulo -----------------------------------------
+
+    #[test]
+    fn t130_local_opcional_sobre_valor_ja_opcional_nao_vira_duplo() {
+        // `local k? = x` com `x: string?` é `string?`: o `~= nil` estreita, e
+        // a sugestão da mensagem de `local k = x` funciona como escrita.
+        check_source(
+            "function f(x: string?): integer\n    local k? = x\n    if k ~= nil then\n        \
+             if k == \"a\" then\n            return 1\n        end\n        print(k)\n    end\n    \
+             return 0\nend\nfunction main(args: {string}): integer\n    return f(nil)\nend\n",
+        )
+        .unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+    }
+
+    #[test]
+    fn t126_variavel_de_modulo_tipa_e_os_usos_viram_modvar() {
+        let fonte = "local n = 1\n\
+                     local xs: {integer} = {}\n\
+                     local nome: string? = nil\n\
+                     function soma(): integer\n    n = n + 1\n    xs[#xs + 1] = n\n    return #xs\nend\n\
+                     function sombra(): integer\n    local n = 10\n    return n\nend\n\
+                     function main(args: {string}): integer\n    return soma()\nend";
+        let programa = check_source(fonte).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        let vars: Vec<(&str, String)> = programa
+            .iter()
+            .filter_map(|t| match t {
+                TypedTopLevel::Var { name, ty, .. } => Some((name.as_str(), type_name(ty))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            vars,
+            vec![("n", "integer".to_string()), ("xs", "{integer}".to_string()), ("nome", "string?".to_string())]
+        );
+        let corpo = |nome: &str| {
+            programa
+                .iter()
+                .find_map(|t| match t {
+                    TypedTopLevel::Func { name, body, .. } if name == nome => Some(format!("{body:?}")),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(corpo("soma").contains("ModVar(\"n\")"), "{}", corpo("soma"));
+        assert!(corpo("soma").contains("ModVar(\"xs\")"));
+        // A local `n` esconde a variável de módulo.
+        assert!(!corpo("sombra").contains("ModVar"), "{}", corpo("sombra"));
+    }
+
+    #[test]
+    fn t126_recusas_das_variaveis_de_modulo() {
+        let erro = |fonte: &str| mensagens(&check_source(fonte).unwrap_err());
+        let main = "function main(args: {string}): integer\n    return 0\nend\n";
+        assert!(
+            erro(&format!("local a = 1\nlocal b = a + 1\n{main}"))
+                .contains("o valor inicial de uma variável de módulo não pode ler outra variável de módulo ('a')")
+        );
+        assert!(
+            erro(&format!("import tempo\nlocal ms = tempo.duracao_ms(\"2s\")\n{main}")).contains(
+                "o valor inicial de 'ms' chama 'tempo.duracao_ms', que é falível: o valor inicial de uma variável de módulo não pode ter efeitos."
+            )
+        );
+        assert!(
+            erro(&format!("local a = 1\nfunction le(): integer\n    return a\nend\nlocal b = le()\n{main}"))
+                .contains("chama 'le', que usa o estado do módulo")
+        );
+        assert!(
+            erro(&format!("import data\nlocal df: data.DataFrame? = nil\n{main}"))
+                .contains("a variável de módulo 'df' não pode guardar um data.DataFrame (tipo opaco).")
+        );
+        assert!(
+            erro(&format!("function x(): integer\n    return 1\nend\nlocal x = 2\n{main}"))
+                .contains("'x' já foi declarado antes.")
+        );
+        // Ler como valor junto de uma chamada com estado é permitido (os
+        // backends leem uma cópia); emprestar, não.
+        let base = "local xs: {integer} = {}\n\
+                    function soma(): integer\n    return #xs\nend\n\
+                    function poe(v: {integer})\n    xs[1] = #v\nend\n\
+                    function pura(v: {integer}, n: integer): integer\n    return #v + n\nend\n";
+        let main = |corpo: &str| format!("{base}function main(args: {{string}}): integer\n{corpo}\n    return 0\nend");
+        check_source(&main("    print(\"\" .. #xs .. soma() .. xs[1])")).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        check_source(&main("    print(\"\" .. pura(xs, 1))")).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        let emprestimo = erro(&main("    print(\"\" .. pura(xs, soma()))"));
+        assert!(
+            emprestimo.contains("esta expressão passa a variável de módulo 'xs' por referência a 'pura' e chama 'soma', que usa o estado do módulo"),
+            "{emprestimo}"
+        );
+        let proprio = erro(&main("    poe(xs)"));
+        assert!(
+            proprio.contains("'poe' usa o estado do módulo e recebe a variável de módulo 'xs' por referência"),
+            "{proprio}"
+        );
+        // Opcional de módulo não estreita: a mensagem pede uma local.
+        assert!(erro(
+            "record P\n    nome: string\nend\nlocal p: P? = nil\n\
+             function main(args: {string}): integer\n    if p ~= nil then\n        print(p.nome)\n    end\n    return 0\nend",
+        )
+        .contains("guarde-o num `local`"));
+    }
+
+    #[test]
+    fn t126_alvo_inteiro_aceita_chamada_com_estado_e_indice_nao() {
+        let base = "local xs: {integer} = {1}\nlocal n = 0\n\
+                    function prox(): integer\n    n = n + 1\n    return n\nend\n";
+        let main = |corpo: &str| format!("{base}function main(args: {{string}}): integer\n{corpo}\n    return 0\nend");
+        check_source(&main("    n = prox()\n    xs[1] = prox()")).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        assert!(mensagens(&check_source(&main("    xs[prox()] = 5")).unwrap_err()).contains("chama 'prox'"));
+    }
+
+    // ---- T146: decimal -------------------------------------------------
+
+    #[test]
+    fn t146_decimal_tipa_literais_contas_comparacoes_e_casts() {
+        let fonte = concat!(
+            "import decimal\n",
+            "record Gasto\n",
+            "    valor: decimal minimo 0.01, padrao 1\n",
+            "    gorjeta: decimal?\n",
+            "end\n",
+            "function f(g: Gasto, n: integer): decimal\n",
+            "    local a: decimal = 32.90\n",
+            "    local b: decimal? = -1.5\n",
+            "    local c = g.valor * n + 0.10 - a\n",
+            "    if c > 10 and c ~= 3 and 2 <= c then\n",
+            "        return -c\n",
+            "    end\n",
+            "    local t = \"total: \" .. c\n",
+            "    local x = (c as float) + 1.5\n",
+            "    return decimal.divide((n as decimal) * 2, a, 2)\n",
+            "end\n",
+            "function main(args: {string}): integer\n",
+            "    return 0\n",
+            "end\n",
+        );
+        let programa = check_source(fonte).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        let corpo = programa
+            .iter()
+            .find_map(|t| match t {
+                TypedTopLevel::Func { name, body, .. } if name == "f" => Some(body),
+                _ => None,
+            })
+            .expect("f");
+        // O literal guarda as casas escritas.
+        let TypedStat::Block { stats, .. } = corpo.as_ref() else {
+            panic!("{corpo:?}");
+        };
+        let TypedStat::Decl { value, .. } = &stats[0] else {
+            panic!("{:?}", stats[0]);
+        };
+        assert_eq!(value.kind, TypedExpKind::Decimal("32.90".into()));
+    }
+
+    #[test]
+    fn t146_erros_de_decimal_com_posicao() {
+        let casos: &[(&str, &str, (usize, usize))] = &[
+            (
+                "    local a: decimal = 1\n    local b = a / 2",
+                "`/` não divide decimais: use `decimal.divide(a, b, casas)`",
+                (4, 17),
+            ),
+            (
+                "    local a: decimal = 1\n    local x: float = 0.5\n    local b = a + x",
+                "`+` não mistura decimal com float",
+                (5, 19),
+            ),
+            (
+                "    local a: decimal = 1\n    local b = a % 2",
+                "`%` não vale para decimal",
+                (4, 17),
+            ),
+            ("    local a: decimal = 1e3", "literal decimal inválido: '1e3' não é um decimal", (3, 24)),
+            (
+                "    local a: decimal = 1.12345678901234567890123456789",
+                "tem 29 casas, e um decimal tem no máximo 28",
+                (3, 24),
+            ),
+            ("    local x = 0.5 as decimal\n    local y = x", "", (0, 0)),
+            ("    local x: float = 0.5\n    local y = x as decimal", "float não vira decimal por `as`", (4, 17)),
+            ("    local a: decimal = 1\n    local n = a as integer", "decimal não vira integer por `as`", (4, 17)),
+            ("    local a: decimal = 1\n    local v = a as value", "decimal não sobe para `value`", (4, 17)),
+            ("    local n = 1\n    local a: decimal = n", "esperado decimal, encontrado integer", (4, 11)),
+            ("    local a: decimal = 1\n    local b = a and true", "operando de `and` precisa ser boolean, encontrado decimal", (4, 15)),
+            ("    local a: decimal = 1\n    local b = a == \"1\"", "operando de `==` com decimal precisa ser decimal ou integer, encontrado string", (4, 20)),
+        ];
+        for (corpo, esperado, (linha, coluna)) in casos {
+            let fonte = format!("import decimal\nfunction main(args: {{string}}): integer\n{corpo}\n    return 0\nend\n");
+            let resultado = check_source(&fonte);
+            if esperado.is_empty() {
+                resultado.unwrap_or_else(|e| panic!("{corpo}: {}", mensagens(&e)));
+                continue;
+            }
+            let erros = resultado.expect_err(corpo);
+            let erro = erros
+                .iter()
+                .find(|e| e.message.contains(esperado))
+                .unwrap_or_else(|| panic!("{corpo}: {}", mensagens(&erros)));
+            assert_eq!((erro.loc.line, erro.loc.col), (*linha, *coluna), "{corpo}: {}", erro.message);
+        }
+        let erros = check_source("record decimal\n    x: integer\nend\nfunction main(args: {string}): integer\n    return 0\nend\n")
+            .expect_err("record decimal");
+        assert!(mensagens(&erros).contains("'decimal' é o nome de um tipo da linguagem; escolha outro nome de record."));
+    }
+
+    #[test]
+    fn t147_datas_tipam_literais_comparacoes_concat_e_tempo() {
+        let fonte = "import tempo\n\
+            record Recibo\n    dia: data\n    criado_em: data_hora\n    vence: data?\nend\n\
+            function main(args: {string}): integer\n\
+            \x20   local d: data = \"2026-12-11\"\n\
+            \x20   local antes: data = \"1969-12-31\"\n\
+            \x20   local t: data_hora = \"2026-12-11T10:45:00-03:00\"\n\
+            \x20   local r: Recibo = {dia = d, criado_em = t, vence = \"2027-01-10\"}\n\
+            \x20   local depois = tempo.soma_dias(d, 30)\n\
+            \x20   local ok = d < \"2027-01-01\" and antes <= d and r.dia == d\n\
+            \x20   local s = \"dia \" .. d .. \" às \" .. t\n\
+            \x20   local n = tempo.dias_entre(antes, d) + tempo.ano(depois)\n\
+            \x20   local talvez? = tempo.data_de_texto(\"2026-02-30\")\n\
+            \x20   if talvez ~= nil and ok then\n        print(s .. n)\n    end\n\
+            \x20   return 0\nend\n";
+        let programa = check_source(fonte).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        let corpo = programa
+            .iter()
+            .find_map(|top| match top {
+                TypedTopLevel::Func { name, body, .. } if name == "main" => Some(body),
+                _ => None,
+            })
+            .expect("main");
+        let TypedStat::Block { stats, .. } = corpo.as_ref() else {
+            panic!("corpo do main");
+        };
+        let valores: Vec<&TypedExp> = stats
+            .iter()
+            .filter_map(|st| match st {
+                TypedStat::Decl { value, .. } => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(valores[0].kind, TypedExpKind::Data(20798)), "{:?}", valores[0].kind);
+        assert!(matches!(valores[1].kind, TypedExpKind::Data(-1)), "{:?}", valores[1].kind);
+        assert!(
+            matches!(valores[2].kind, TypedExpKind::DataHora(1_796_996_700_000)),
+            "{:?}",
+            valores[2].kind
+        );
+        assert_eq!(valores[4].ty, Type::Data);
+        assert_eq!(valores[5].ty, Type::Boolean);
+        assert_eq!(valores[6].ty, Type::String);
+        assert_eq!(valores[7].ty, Type::Integer);
+        assert_eq!(valores[8].ty, Type::Option { base: Box::new(Type::Data) });
+    }
+
+    #[test]
+    fn t147_erros_de_data_com_posicao() {
+        let casos: &[(&str, &str, (usize, usize))] = &[
+            ("    local d: data = \"2026-02-30\"", "literal data inválido: \"2026-02-30\"", (3, 21)),
+            ("    local d: data = \"11/12/2026\"", "uma data é \"AAAA-MM-DD\"", (3, 21)),
+            ("    local t: data_hora = \"2026-12-11T10:45:00\"", "literal data_hora inválido", (3, 26)),
+            (
+                "    local d: data = \"2026-12-11\"\n    local e = d + 1",
+                "`+` não faz conta com data: use `tempo.soma_dias(d, n)`",
+                (4, 17),
+            ),
+            (
+                "    local t: data_hora = \"2026-12-11T00:00:00Z\"\n    local u = t - t",
+                "`-` não faz conta com data_hora: use `tempo.soma_segundos(t, n)`",
+                (4, 17),
+            ),
+            (
+                "    local d: data = \"2026-12-11\"\n    local t: data_hora = \"2026-12-11T00:00:00Z\"\n    local b = d < t",
+                "operando de `<` com data precisa ser data, encontrado data_hora",
+                (5, 19),
+            ),
+            (
+                "    local d: data = \"2026-12-11\"\n    local b = d == 20798",
+                "operando de `==` com data precisa ser data, encontrado integer",
+                (4, 20),
+            ),
+            ("    local d: data = \"2026-12-11\"\n    local v = d as value", "data não sobe para `value`", (4, 17)),
+            ("    local s = \"2026-12-11\"\n    local d: data = s", "esperado data, encontrado string", (4, 11)),
+            ("    local d = tempo.data(2026, 12, 11)\n    local m = d * 2", "`*` não vale para data", (4, 17)),
+        ];
+        for (corpo, esperado, (linha, coluna)) in casos {
+            let fonte = format!("import tempo\nfunction main(args: {{string}}): integer\n{corpo}\n    return 0\nend\n");
+            let erros = check_source(&fonte).expect_err(corpo);
+            let erro = erros
+                .iter()
+                .find(|e| e.message.contains(esperado))
+                .unwrap_or_else(|| panic!("{corpo}: {}", mensagens(&erros)));
+            assert_eq!((erro.loc.line, erro.loc.col), (*linha, *coluna), "{corpo}: {}", erro.message);
+        }
+        for nome in ["data", "data_hora"] {
+            let erros = check_source(&format!(
+                "enum {nome}\n    A\nend\nfunction main(args: {{string}}): integer\n    return 0\nend\n"
+            ))
+            .expect_err(nome);
+            assert!(
+                mensagens(&erros).contains(&format!("'{nome}' é o nome de um tipo da linguagem")),
+                "{}",
+                mensagens(&erros)
+            );
+        }
+    }
+
+    #[test]
+    fn t147_o_relogio_fica_fora_do_componente_e_do_valor_inicial() {
+        let fonte = "import tempo\n\
+            local inicio = tempo.agora()\n\
+            function hoje_aqui(): data\n    return tempo.hoje(\"America/Sao_Paulo\")\nend\n\
+            componente Calendario\n    prop dia: data\n\
+            \x20   function eh_hoje(): boolean\n        return dia == hoje_aqui()\n    end\nend\n\
+            function main(args: {string}): integer\n    return 0\nend\n";
+        let erros = check_source(fonte).expect_err("relógio");
+        let textos = mensagens(&erros);
+        for esperado in [
+            "o valor inicial de 'inicio' chama 'tempo.agora', que lê o relógio",
+            "no componente 'Calendario', a função 'eh_hoje' lê o relógio",
+        ] {
+            assert!(textos.contains(esperado), "faltou {esperado}: {textos}");
+        }
+        // Fora do componente, o relógio é só uma função como as outras.
+        let ok = "import tempo\nfunction main(args: {string}): integer\n    local t = tempo.agora()\n    print(\"\" .. tempo.data_local(t, \"UTC\"))\n    return 0\nend\n";
+        check_source(ok).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+    }
+
+    // ---- T148: modelo ------------------------------------------------------
+
+    const T148_GASTOS: &str = "enum Forma\n    Pix\n    Cartao\nend\n\
+        modelo Categoria\n    nome: string          tamanho 1..60, unico\n    gastos: {Gasto}\nend\n\
+        modelo Gasto\n    descricao: string     tamanho 1..200\n    valor: decimal        casas 2, minimo 0.01\n\
+        \x20   dia: data             indice\n    forma: Forma\n    categoria: Categoria\n\
+        \x20   nota: string?         privado\n    criado_em: data_hora  automatico\nend\n";
+
+    fn t148_modelo<'p>(programa: &'p TypedProgram, nome: &str) -> &'p MetaModelo {
+        programa
+            .iter()
+            .find_map(|t| match t {
+                TypedTopLevel::Modelo { meta, .. } if meta.nome == nome => Some(meta),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("sem o modelo {nome}"))
+    }
+
+    fn t148_campos(programa: &TypedProgram, nome: &str) -> Vec<(String, Type)> {
+        programa
+            .iter()
+            .find_map(|t| match t {
+                TypedTopLevel::Record { name, fields, .. } if name == nome => Some(fields.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("sem o record {nome}"))
+    }
+
+    #[test]
+    fn t148_modelo_vira_record_com_metadados() {
+        let fonte = format!("{T148_GASTOS}function main(args: {{string}}): integer\n    return 0\nend\n");
+        let programa = check_source(&fonte).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        let campos = t148_campos(&programa, "Gasto");
+        let nomes: Vec<&str> = campos.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            nomes,
+            ["id", "descricao", "valor", "dia", "forma", "categoria_id", "categoria", "nota", "criado_em"]
+        );
+        assert_eq!(campos[0].1, Type::Integer);
+        assert_eq!(campos[5].1, Type::Integer);
+        assert!(
+            matches!(&campos[6].1, Type::Relacao { base } if matches!(&**base, Type::Record { name, .. } if name == "Categoria")),
+            "{:?}",
+            campos[6].1
+        );
+        let gasto = t148_modelo(&programa, "Gasto");
+        assert_eq!(gasto.tabela, "gasto");
+        let colunas: Vec<&str> = gasto.colunas.iter().map(|c| c.campo.as_str()).collect();
+        assert_eq!(colunas, ["id", "descricao", "valor", "dia", "forma", "categoria_id", "nota", "criado_em"]);
+        let c = |n| gasto.coluna(n).unwrap();
+        assert_eq!(c("id").tipo, TipoDeColuna::Id);
+        assert_eq!(c("descricao").tipo, TipoDeColuna::Texto { maximo: Some(200) });
+        assert_eq!(c("valor").tipo, TipoDeColuna::Decimal { casas: 2 });
+        assert!(c("dia").indice && !c("dia").unico);
+        assert_eq!(
+            c("forma").tipo,
+            TipoDeColuna::Enum { nome: "Forma".to_string(), variantes: vec!["Pix".to_string(), "Cartao".to_string()] }
+        );
+        let alvo = AlvoDeModelo { modulo: None, nome: "Categoria".to_string() };
+        assert_eq!(c("categoria_id").referencia, Some(alvo.clone()));
+        assert!(c("categoria_id").indice && !c("categoria_id").nulo);
+        assert!(c("nota").nulo && c("nota").privado && gasto.privado("nota"));
+        assert!(c("criado_em").automatico);
+        assert_eq!(c("criado_em").tipo, TipoDeColuna::DataHora);
+        assert_eq!(
+            gasto.relacoes,
+            [RelacaoDeModelo::PertenceA {
+                campo: "categoria".to_string(),
+                coluna: "categoria_id".to_string(),
+                alvo,
+                opcional: false,
+            }]
+        );
+        let categoria = t148_modelo(&programa, "Categoria");
+        assert!(categoria.coluna("nome").unwrap().unico);
+        assert_eq!(categoria.coluna("nome").unwrap().tipo, TipoDeColuna::Texto { maximo: Some(60) });
+        assert_eq!(
+            categoria.relacoes,
+            [RelacaoDeModelo::TemMuitos {
+                campo: "gastos".to_string(),
+                alvo: AlvoDeModelo { modulo: None, nome: "Gasto".to_string() },
+                coluna_de_la: "categoria_id".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn t148_tabela_por_e_muitos_para_muitos() {
+        let fonte = "modelo ItemDoPedido\n    n: integer\nend\n\
+            modelo Outro\n    tabela \"outros\"\n    n: integer\nend\n\
+            modelo P\n    nome: string\n    chegadas: {T} por destino\nend\n\
+            modelo T\n    origem: P\n    destino: P?\nend\n\
+            modelo Aluno\n    nome: string\n    turmas: {Turma}\nend\n\
+            modelo Turma\n    nome: string\n    alunos: {Aluno}\nend\n\
+            function main(args: {string}): integer\n    return 0\nend\n";
+        let programa = check_source(fonte).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        assert_eq!(t148_modelo(&programa, "ItemDoPedido").tabela, "item_do_pedido");
+        assert_eq!(t148_modelo(&programa, "Outro").tabela, "outros");
+        assert!(matches!(
+            &t148_modelo(&programa, "P").relacoes[..],
+            [RelacaoDeModelo::TemMuitos { coluna_de_la, .. }] if coluna_de_la == "destino_id"
+        ));
+        let t = t148_modelo(&programa, "T");
+        assert!(t.coluna("destino_id").unwrap().nulo && !t.coluna("origem_id").unwrap().nulo);
+        assert!(matches!(&t148_campos(&programa, "T")[3].1, Type::Option { .. }));
+        for (modelo, daqui, de_la) in [("Aluno", "aluno_id", "turma_id"), ("Turma", "turma_id", "aluno_id")] {
+            match &t148_modelo(&programa, modelo).relacoes[..] {
+                [RelacaoDeModelo::MuitosParaMuitos { tabela_de_ligacao, coluna_daqui, coluna_de_la, .. }] => {
+                    assert_eq!(tabela_de_ligacao, "aluno_turma");
+                    assert_eq!((coluna_daqui.as_str(), coluna_de_la.as_str()), (daqui, de_la));
+                }
+                outro => panic!("{modelo}: {outro:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn t148_erros_do_modelo_com_posicao() {
+        let cat = "modelo Categoria\n    nome: string  tamanho 1..60, unico\nend\n";
+        let casos: &[(String, &str, (usize, usize))] = &[
+            (format!("{cat}modelo G\n    id: integer\nend\n"), "o modelo 'G' já tem `id: integer`", (5, 5)),
+            (
+                format!("{cat}modelo G\n    categoria: Categoria\n    categoria_id: integer\nend\n"),
+                "'categoria_id' é a coluna da relação 'categoria' de 'G', criada por ela",
+                (6, 5),
+            ),
+            (format!("{cat}modelo G\n    nome: string  casas 2\nend\n"), "'casas' vale para decimal, e o campo 'nome' de 'G' é string.", (5, 19)),
+            (format!("{cat}modelo G\n    v: decimal  casas 19\nend\n"), "'casas 19' no campo 'v': de 0 a 18 casas.", (5, 17)),
+            (format!("{cat}modelo G\n    n: integer  automatico\nend\n"), "'automatico' vale para data e data_hora", (5, 17)),
+            (format!("{cat}modelo G\n    tags: {{string}}\nend\n"), "o campo 'tags' de 'G': {string} não cabe numa coluna.", (5, 5)),
+            (
+                format!("record P\n    x: integer\nend\n{cat}modelo G\n    p: P\nend\n"),
+                "'P' é um record, e não um modelo: declare-o como `modelo` para ter uma relação",
+                (8, 5),
+            ),
+            (
+                format!("enum E\n    A(integer)\n    B\nend\n{cat}modelo G\n    e: E\nend\n"),
+                "o enum 'E' tem variante com dados",
+                (9, 5),
+            ),
+            (
+                format!("{cat}modelo G\n    cats: {{Categoria}}\nend\n"),
+                "'cats: {Categoria}' de 'G' não tem o outro lado: 'Categoria' precisa de um campo 'G' (pertence a) ou '{G}' (muitos para muitos).",
+                (5, 5),
+            ),
+            (
+                "modelo P\n    nome: string\n    a: {T}\nend\nmodelo T\n    origem: P\n    destino: P\nend\n".to_string(),
+                "'a: {T}' de 'P' é ambíguo: 'T' pertence a 'P' por origem e destino. Diga qual com `por campo`.",
+                (3, 5),
+            ),
+            (
+                "modelo P\n    nome: string\n    a: {T} por meio\nend\nmodelo T\n    origem: P\nend\n".to_string(),
+                "'T' não tem o campo 'meio: P' para `por meio`.",
+                (3, 16),
+            ),
+            (format!("{cat}modelo G\n    nome: string por x\nend\n"), "`por` só vale num campo `{Modelo}` (tem muitos)", (5, 22)),
+            (
+                format!("{cat}modelo G\n    categoria: Categoria  tamanho 1..2\nend\n"),
+                "'categoria' é uma relação de 'G', e relação não tem regra de validação.",
+                (5, 27),
+            ),
+            (
+                format!("{cat}modelo G\n    categoria: Categoria  automatico\nend\n"),
+                "'automatico' não vale na relação 'categoria' de 'G' (só `unico` e `indice`, na coluna dela).",
+                (5, 27),
+            ),
+            (
+                "modelo A\n    n: string\nend\nmodelo B\n    tabela \"a\"\n    n: string\nend\n".to_string(),
+                "a tabela 'a' já é do modelo 'A'",
+                (5, 5),
+            ),
+            ("modelo A\n    tabela \"Ab-c\"\n    n: string\nend\n".to_string(), "'Ab-c' não serve de nome de tabela", (2, 5)),
+            ("modelo A\n    n: string  unico, unico\nend\n".to_string(), "o modificador 'unico' aparece duas vezes", (2, 23)),
+            (
+                "modelo P\n    nome: string\n    amigos: {P}\nend\n".to_string(),
+                "muitos para muitos de um modelo com ele mesmo ainda não existe",
+                (3, 5),
+            ),
+            (
+                format!("{cat}modelo G\n    categoria: Categoria\nend\nfunction f()\n    local c: Categoria = {{nome = \"x\"}}\n    local g: G = {{categoria_id = 1, categoria = c}}\nend\n"),
+                "'categoria' é uma relação de 'G' e não entra no literal: quem a preenche é a consulta; dê o 'categoria_id'.",
+                (9, 37),
+            ),
+            (
+                format!("{cat}modelo G\n    categoria: Categoria\nend\nfunction f()\n    local g: G = {{categoria_id = 1}}\n    g.categoria.nome = \"y\"\nend\n"),
+                "não é possível atribuir através da relação 'categoria' de 'G': quem a preenche é a consulta. Para trocar, atribua 'categoria_id'.",
+                (9, 5),
+            ),
+            (
+                format!("import json\n{cat}function f()\n    local c = json.decodifica(\"{{}}\") as Categoria\nend\n"),
+                "json.decodifica não produz Categoria: 'Categoria' é um modelo, e dado de fora chega num record declarado",
+                (6, 30),
+            ),
+            (
+                format!("import json\n{cat}record R\n    cs: {{Categoria}}\nend\nfunction f()\n    local r = json.decodifica(\"{{}}\") as R\nend\n"),
+                "json.decodifica não produz R: 'Categoria' é um modelo",
+                (9, 30),
+            ),
+            (
+                format!("{cat}rotas api\n    post \"/c\" -> cria\nend\nfunction cria(c: Categoria): Categoria\n    return c\nend\n"),
+                "o parâmetro 'c' de 'cria' é Categoria: 'Categoria' é um modelo",
+                (5, 5),
+            ),
+        ];
+        for (fonte, esperado, (linha, coluna)) in casos {
+            let erros = check_source(fonte).expect_err(fonte);
+            let erro = erros
+                .iter()
+                .find(|e| e.message.contains(esperado))
+                .unwrap_or_else(|| panic!("{fonte}: {}", mensagens(&erros)));
+            assert_eq!((erro.loc.line, erro.loc.col), (*linha, *coluna), "{fonte}: {}", erro.message);
+        }
+    }
+
+    #[test]
+    fn t153_indice_de_texto_pede_tamanho() {
+        let casos: &[(&str, &str, (usize, usize))] = &[
+            (
+                "modelo A\n    n: string  unico\nend\n",
+                "'unico' no campo 'n' de 'A': o índice de um texto precisa de limite (o MySQL não indexa \
+                 texto sem tamanho). Dê um `tamanho a..b` ao campo, até 768.",
+                (2, 16),
+            ),
+            ("modelo A\n    n: string?  indice\nend\n", "'indice' no campo 'n' de 'A': o índice de um texto", (2, 17)),
+            (
+                "modelo A\n    n: string  tamanho 1..800, indice\nend\n",
+                "'indice' no campo 'n' de 'A': num índice, o texto vai até 768 caracteres, e o `tamanho` \
+                 deste vai até 800.",
+                (2, 32),
+            ),
+        ];
+        for (fonte, esperado, (linha, coluna)) in casos {
+            let erros = check_source(fonte).expect_err(fonte);
+            let erro = erros
+                .iter()
+                .find(|e| e.message.contains(esperado))
+                .unwrap_or_else(|| panic!("{fonte}: {}", mensagens(&erros)));
+            assert_eq!((erro.loc.line, erro.loc.col), (*linha, *coluna), "{fonte}: {}", erro.message);
+        }
+        // Com limite até 768, e em quem não é texto, vale.
+        check_source(
+            "modelo A\n    n: string  tamanho 1..768, unico\n    d: data  indice\n    k: integer  unico\nend\n\
+             function main(args: {string}): integer\n    return 0\nend\n",
+        )
+            .unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+    }
+
+    #[test]
+    fn t148_literal_omite_id_relacao_e_automatico() {
+        let fonte = format!(
+            "{T148_GASTOS}function f(g: Gasto): string\n    return g.categoria.nome\nend\n\
+             function main(args: {{string}}): integer\n\
+             \x20   local g: Gasto = {{descricao = \"x\", valor = 1.50, dia = \"2026-12-11\", forma = Pix, categoria_id = 1, nota = nil}}\n\
+             \x20   local c: Categoria = {{nome = \"Casa\"}}\n    return 0\nend\n"
+        );
+        let programa = check_source(&fonte).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        // Os valores das declarações e dos `return` do nível de cima.
+        let mut exps = Vec::new();
+        for top in &programa {
+            if let TypedTopLevel::Func { body, .. } = top
+                && let TypedStat::Block { stats, .. } = &**body
+            {
+                for s in stats {
+                    match s {
+                        TypedStat::Decl { value, .. } => exps.push(value.clone()),
+                        TypedStat::Return { exps: es, .. } => exps.extend(es.iter().cloned()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut literais = Vec::new();
+        let mut leituras = Vec::new();
+        for e in &exps {
+            match &e.kind {
+                TypedExpKind::RecordLit { type_name, fields } => literais.push((type_name.clone(), fields.clone())),
+                // `g.categoria.nome`: o campo `nome` de uma leitura da relação.
+                TypedExpKind::Field { base, .. } => {
+                    if let TypedExpKind::LeRelacao { modelo, campo, .. } = &base.kind {
+                        leituras.push((modelo.clone(), campo.clone(), base.ty.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let gasto = &literais.iter().find(|(n, _)| n == "Gasto").unwrap().1;
+        let valor = |n: &str| &gasto.iter().find(|(c, _)| c == n).unwrap().1.kind;
+        assert_eq!(*valor("id"), TypedExpKind::Integer(0));
+        assert_eq!(*valor("categoria"), TypedExpKind::RelacaoVazia);
+        assert_eq!(*valor("criado_em"), TypedExpKind::DataHora(0));
+        let categoria = &literais.iter().find(|(n, _)| n == "Categoria").unwrap().1;
+        assert_eq!(categoria.iter().find(|(c, _)| c == "gastos").unwrap().1.kind, TypedExpKind::RelacaoVazia);
+        assert!(
+            matches!(&leituras[..], [(m, c, Type::Record { name, .. })] if m == "Gasto" && c == "categoria" && name == "Categoria"),
+            "{leituras:?}"
+        );
+        // Sem um campo obrigatório comum, o literal continua errado.
+        let sem = format!("{T148_GASTOS}function f()\n    local g: Gasto = {{valor = 1.50, dia = \"2026-12-11\", forma = Pix, categoria_id = 1, nota = nil}}\nend\n");
+        assert!(mensagens(&check_source(&sem).expect_err("descricao")).contains("falta o campo 'descricao' no construtor de 'Gasto'."));
+    }
+
+    #[test]
+    fn t148_privado_fica_fora_do_componente() {
+        let fonte = format!(
+            "{T148_GASTOS}componente Detalhe\n    prop g: Gasto\n\
+             \x20   function resumo(): string\n        return g.descricao .. (g.nota or \"\")\n    end\nend\n\
+             function servidor(g: Gasto): string\n    local n? = g.nota\n    return g.descricao\nend\n\
+             function main(args: {{string}}): integer\n    return 0\nend\n"
+        );
+        let erros = check_source(&fonte).expect_err("privado");
+        let textos = mensagens(&erros);
+        assert!(
+            textos.contains("o campo 'nota' de 'Gasto' é `privado` e não chega ao navegador: o componente 'Detalhe' não pode lê-lo."),
+            "{textos}"
+        );
+        assert_eq!(erros.len(), 1, "{textos}");
+    }
+
+    // ---- T150: consultas ----------------------------------------------
+
+    /// 22 linhas: a função dos casos começa na 23, e o corpo na 24.
+    const T150_BASE: &str = "import tempo\nenum Forma\n    Pix\n    Cartao\nend\n\
+        modelo Categoria\n    nome: string\nend\n\
+        modelo Gasto\n    descricao: string\n    valor: decimal\n    dia: data\n    forma: Forma\n\
+        \x20   pago: boolean\n    categoria: Categoria?\n    nota: string?\n    criado_em: data_hora  automatico\nend\n\
+        record Total\n    categoria_id: integer?\n    total: decimal\nend\n";
+
+    #[test]
+    fn t150_consultas_tipam_e_tem_efeitos() {
+        let fonte = format!(
+            "{T150_BASE}function f(busca: string?, n: integer, formas: {{Forma}}): {{Total}}\n\
+             \x20   local c = Gasto.ordenar(dia).ordenar_desc(valor, descricao)\n\
+             \x20   if busca ~= nil then\n        c = c.onde(descricao.contem(busca) or nota.comeca_com(busca))\n    end\n\
+             \x20   c = c.onde(forma.em(formas) and valor.entre(1, 10.5) and categoria_id ~= nil and not pago)\n\
+             \x20   c = c.onde(tempo.mes(dia) == n and tempo.dia_da_semana(dia) >= 6 and dia < \"2027-01-01\")\n\
+             \x20   local todos = c.pagina(n, 20).todos()\n\
+             \x20   local um? = c.limite(1).primeiro()\n\
+             \x20   local quantos = c.contar()\n\
+             \x20   local tem = c.existe()\n\
+             \x20   local total = c.soma(valor)\n\
+             \x20   local media? = c.media(valor)\n\
+             \x20   local ultimo? = c.maximo(dia)\n\
+             \x20   local primeiro_nome? = c.minimo(descricao)\n\
+             \x20   local g = Gasto.agrupar(categoria_id, tempo.mes(dia))\n\
+             \x20   return g.ordenar_desc(soma(valor)).ordenar(categoria_id).selecionar({{total = soma(valor), categoria_id = categoria_id}})\n\
+             end\nfunction main(args: {{string}}): integer\n    return 0\nend\n"
+        );
+        let programa = check_source(&fonte).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        let Some(TypedTopLevel::Func { body, inferido, .. }) =
+            programa.iter().find(|t| matches!(t, TypedTopLevel::Func { name, .. } if name == "f"))
+        else {
+            panic!("sem f")
+        };
+        assert!(inferido.efeitos.assincrono && inferido.efeitos.falivel);
+        let TypedStat::Block { stats, .. } = &**body else { panic!() };
+        let tipos: Vec<(String, String)> = stats
+            .iter()
+            .filter_map(|s| match s {
+                TypedStat::Decl { name, ty, .. } => Some((name.clone(), type_name(ty))),
+                _ => None,
+            })
+            .collect();
+        let esperado = [
+            ("c", "consulta de Gasto"),
+            ("todos", "{Gasto}"),
+            ("um", "Gasto?"),
+            ("quantos", "integer"),
+            ("tem", "boolean"),
+            ("total", "decimal"),
+            ("media", "float?"),
+            ("ultimo", "data?"),
+            ("primeiro_nome", "string?"),
+            ("g", "consulta de Gasto agrupada por categoria_id, tempo.mes(dia)"),
+        ];
+        assert_eq!(
+            tipos,
+            esperado.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>()
+        );
+        // O `selecionar` sai na ordem do record, não na do literal.
+        let Some(TypedStat::Return { exps, .. }) = stats.last() else { panic!() };
+        let TypedExpKind::FimDeConsulta { fim, .. } = &exps[0].kind else { panic!("{:?}", exps[0].kind) };
+        let FimDeConsulta::Selecionar { record, campos } = &**fim else { panic!() };
+        assert_eq!(record, "Total");
+        assert_eq!(campos.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["categoria_id", "total"]);
+        // Sem fim de consulta, a função continua pura.
+        let pura = format!("{T150_BASE}function main(args: {{string}}): integer\n    local c = Gasto.onde(pago)\n    return 0\nend\n");
+        let programa = check_source(&pura).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        assert!(programa.iter().any(|t| matches!(t, TypedTopLevel::Func { inferido, .. } if inferido.efeitos == crate::efeitos::Efeitos::NENHUM)));
+    }
+
+    #[test]
+    fn t150_erros_da_consulta_com_posicao() {
+        let corpo = |linhas: &str| {
+            format!("{T150_BASE}function f(busca: string, n: integer)\n{linhas}\nend\nfunction main(args: {{string}}): integer\n    return 0\nend\n")
+        };
+        let casos: &[(String, &str, (usize, usize))] = &[
+            (corpo("    local c = Gasto.onde(valor + 1 > 2)"), "na consulta, a coluna 'valor' entra em comparações", (24, 32)),
+            (
+                corpo("    local descricao = \"x\"\n    local c = Gasto.onde(descricao == \"y\")"),
+                "'descricao' é coluna de 'Gasto' e também uma variável aqui: dentro de `onde`, o nome é a coluna. Renomeie a variável.",
+                (25, 26),
+            ),
+            // T181: um módulo com o nome da coluna (o `email`).
+            (
+                format!("import data as descricao\n{}", corpo("    local c = Gasto.onde(descricao == \"y\")")),
+                "'descricao' é coluna de 'Gasto' e também um módulo importado aqui: dentro de `onde`, o nome é a coluna. Importe o módulo com outro nome: `import data as outro_nome`.",
+                (25, 26),
+            ),
+            (corpo("    local c = Gasto.onde(busca == \"y\" and descricao == busca)"), "", (0, 0)),
+            (corpo("    local c = Gasto.onde(categoria == nil)"), "'categoria' é relação de 'Gasto': na consulta, use a coluna 'categoria_id'.", (24, 26)),
+            (corpo("    local c = Gasto.onde(valor)"), "o `onde` precisa de uma condição (boolean), e esta é decimal.", (24, 26)),
+            (corpo("    local c = Gasto.onde(valor > n)"), "'valor' é decimal, e o outro lado de `>` é integer. Converta com `as decimal`.", (24, 32)),
+            (corpo("    local c = Gasto.onde(dia == nil)"), "'dia' não aceita nil (data): `== nil` nunca muda.", (24, 30)),
+            (corpo("    local c = Gasto.onde(forma < Pix)"), "`<` não ordena Forma.", (24, 32)),
+            (corpo("    local c = Gasto.onde(soma(valor) > 10)"), "'soma(...)': uma agregação não entra no `onde`", (24, 30)),
+            (corpo("    local c = Gasto.ordenar(soma(valor))"), "'soma(...)': ordenar por uma agregação pede `agrupar` antes.", (24, 33)),
+            (
+                corpo("    local c = Gasto.agrupar(categoria_id).ordenar(dia)"),
+                "a consulta está agrupada por categoria_id: ordene por um grupo ou por uma agregação, e não por 'dia'.",
+                (24, 51),
+            ),
+            (
+                corpo("    local xs = Gasto.agrupar(categoria_id).todos()"),
+                "a consulta está agrupada (categoria_id) e termina em `selecionar`, e não em `todos`.",
+                (24, 49),
+            ),
+            (
+                corpo("    local ts = Gasto.agrupar(categoria_id).selecionar({categoria_id = categoria_id, total = soma(valor)})"),
+                "`selecionar` monta um record declarado, e daqui não se vê qual",
+                (24, 54),
+            ),
+            (
+                corpo("    local ts: {Total} = Gasto.agrupar(forma).selecionar({categoria_id = categoria_id, total = soma(valor)})"),
+                "o campo 'categoria_id' é 'categoria_id', que não está no `agrupar` (forma): use uma agregação ou agrupe por ele.",
+                (24, 73),
+            ),
+            (
+                corpo("    local ts: {Total} = Gasto.selecionar({categoria_id = categoria_id, total = soma(valor)})"),
+                "sem `agrupar`, `selecionar` leva só agregações (uma linha com os totais) ou só colunas (uma linha por registro).",
+                (24, 42),
+            ),
+            (
+                corpo("    local ts: {Total} = Gasto.agrupar(categoria_id).selecionar({categoria_id = categoria_id})"),
+                "faltam campos de 'Total' no `selecionar`: total.",
+                (24, 64),
+            ),
+            (
+                corpo("    local ts: {Total} = Gasto.agrupar(categoria_id).selecionar({categoria_id = categoria_id, total = media(valor)})"),
+                "o campo 'total' de 'Total' é decimal, e 'media(valor)' dá float? (declare 'total: float?').",
+                (24, 107),
+            ),
+            (
+                corpo("    local ts: {Categoria} = Gasto.agrupar(descricao).selecionar({nome = descricao})"),
+                "`selecionar` monta um record declarado com o que a consulta calcula, e 'Categoria' é um modelo",
+                (24, 64),
+            ),
+            (corpo("    local x = Gasto.soma(descricao)"), "'soma' vale para colunas numéricas (integer, float, decimal), e 'descricao' é string.", (24, 26)),
+            (
+                corpo("    local c = Gasto.onde(descricao.contem(nota))"),
+                "o argumento de `contem` é um valor do programa, e esta expressão usa a coluna 'nota'.",
+                (24, 43),
+            ),
+            (corpo("    local c = Gasto.onde(valor.contem(\"x\"))"), "`contem` vale para texto, e 'valor' é decimal.", (24, 26)),
+            (
+                corpo("    local ns: {integer} = {1, 2}\n    local c = Gasto.onde(descricao.em(ns))"),
+                "`em` recebe {string}, e o valor é {integer}.",
+                (25, 39),
+            ),
+            (
+                corpo("    local c = Gasto.onde(tempo.dia(dia) == 1)"),
+                "na consulta, de `tempo` entram `ano`, `mes` e `dia_da_semana` sobre uma coluna `data`, e não 'dia'.",
+                (24, 35),
+            ),
+            (
+                corpo("    local c = Gasto.onde(tempo.ano(criado_em) == 2026)"),
+                "na consulta, `tempo.ano` recebe uma coluna `data` de 'Gasto', e 'criado_em' é data_hora.",
+                (24, 36),
+            ),
+            (corpo("    local xs = Gasto.onde(pago):todos()"), "a consulta se encadeia com ponto: escreva '.todos(...)', e não ':todos(...)'.", (24, 32)),
+            (
+                corpo("    local c = Gasto.onde(pago)\n    local x = c.filtrar(1)"),
+                "'filtrar' não é operação de consulta. Os passos são",
+                (25, 24),
+            ),
+            (corpo("    local c = Gasto.onde(pago).limite(\"a\")"), "'limite' recebe integer, e o valor é string.", (24, 39)),
+            (corpo("    local c = Gasto.onde(pago, pago)"), "'onde' espera 1 argumento(s), mas recebeu 2.", (24, 25)),
+            (corpo("    local c = Gasto.agrupar(valor + 1)"), "na consulta, a coluna 'valor' entra em comparações", (24, 35)),
+            (
+                corpo("    local c = Gasto.onde(f(descricao, n) == nil)"),
+                "na consulta, a coluna 'descricao' não passa por funções do programa",
+                (24, 27),
+            ),
+            (
+                format!("{T150_BASE}function soma(x: integer): integer\n    return x\nend\nfunction f()\n    local ts: {{Total}} = Gasto.agrupar(categoria_id).selecionar({{categoria_id = categoria_id, total = soma(valor)}})\nend\n"),
+                "'soma' é agregação dentro de `selecionar` e também um nome deste programa: renomeie a função ou a variável.",
+                (27, 106),
+            ),
+            (
+                format!("{T150_BASE}local c = Gasto.onde(pago)\nfunction main(args: {{string}}): integer\n    return 0\nend\n"),
+                "'c' guardaria uma consulta no módulo: a consulta vive numa local",
+                (23, 21),
+            ),
+            (
+                format!("{T150_BASE}local n: integer = Gasto.contar()\nfunction main(args: {{string}}): integer\n    return 0\nend\n"),
+                "o valor inicial de 'n' consulta o banco: o valor inicial de uma variável de módulo não pode ter efeitos.",
+                (23, 32),
+            ),
+        ];
+        let mut errados = Vec::new();
+        for (fonte, esperado, (linha, coluna)) in casos {
+            if esperado.is_empty() {
+                // Uma variável que não é coluna convive com elas.
+                check_source(fonte).unwrap_or_else(|e| panic!("{fonte}: {}", mensagens(&e)));
+                continue;
+            }
+            let erros = check_source(fonte).expect_err(fonte);
+            let Some(erro) = erros.iter().find(|e| e.message.contains(esperado)) else {
+                errados.push(format!("{esperado}\n  => {}", mensagens(&erros)));
+                continue;
+            };
+            if (erro.loc.line, erro.loc.col) != (*linha, *coluna) {
+                errados.push(format!("{esperado}: em {}:{}", erro.loc.line, erro.loc.col));
+            }
+        }
+        assert!(errados.is_empty(), "{}", errados.join("\n"));
+    }
+
+    // ---- T151: Active Record --------------------------------------------
+
+    /// 17 linhas: a função dos casos começa na 18, e o corpo na 19.
+    const T151_BASE: &str = "modelo Categoria\n    nome: string  tamanho 1..60, unico\n    gastos: {Gasto}\nend\n\
+        modelo Gasto\n    descricao: string\n    valor: decimal\n    pago: boolean\n    categoria: Categoria?\n\
+        \x20   nota: string?  privado\n    criado_em: data_hora  automatico\nend\n\
+        record Novo\n    descricao: string\n    valor: decimal\n    pago: boolean\nend\n";
+
+    #[test]
+    fn t151_active_record_tipa_e_tem_efeitos() {
+        let fonte = format!(
+            "{T151_BASE}function f(dados: Novo, id: integer): integer\n\
+             \x20   local g = Gasto.criar(dados)\n\
+             \x20   local h = Gasto.criar({{descricao = \"x\", valor = 1.00, pago = false, categoria_id = nil, nota = \"n\"}})\n\
+             \x20   g.pago = true\n    g:salvar()\n    h:excluir()\n\
+             \x20   local um? = Gasto.com(categoria).buscar(id)\n\
+             \x20   local cs = Categoria.com(gastos).todos()\n\
+             \x20   for c in cs do\n        for x in c.gastos do\n            x:salvar()\n        end\n    end\n\
+             \x20   local n = Gasto.onde(pago == false).atualizar({{pago = true, nota = nil}})\n\
+             \x20   return n + Gasto.onde(pago).excluir()\n\
+             end\nfunction main(args: {{string}}): integer\n    return 0\nend\n"
+        );
+        let programa = check_source(&fonte).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        let Some(TypedTopLevel::Func { body, inferido, .. }) =
+            programa.iter().find(|t| matches!(t, TypedTopLevel::Func { name, .. } if name == "f"))
+        else {
+            panic!("sem f")
+        };
+        assert!(inferido.efeitos.assincrono && inferido.efeitos.falivel);
+        let TypedStat::Block { stats, .. } = &**body else { panic!() };
+        let tipos: Vec<(String, String)> = stats
+            .iter()
+            .filter_map(|s| match s {
+                TypedStat::Decl { name, ty, .. } => Some((name.clone(), type_name(ty))),
+                _ => None,
+            })
+            .collect();
+        let esperado = [("g", "Gasto"), ("h", "Gasto"), ("um", "Gasto?"), ("cs", "{Categoria}"), ("n", "integer")];
+        assert_eq!(tipos, esperado.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>());
+        // `g:salvar()` muda `g`; `h:excluir()` não muda `h`.
+        let mutavel = |nome: &str| {
+            stats.iter().any(|s| matches!(s, TypedStat::Decl { name, mutable: true, .. } if name == nome))
+        };
+        assert!(mutavel("g") && !mutavel("h"));
+        // `criar(dados)` monta o literal de `Gasto` com os campos de `Novo`
+        // e o resto: a categoria e a nota nil, o `automatico` na época.
+        let TypedStat::Decl { value, .. } = &stats[0] else { panic!() };
+        let TypedExpKind::FimDeConsulta { fim, .. } = &value.kind else { panic!("{:?}", value.kind) };
+        let FimDeConsulta::Criar(dados) = &**fim else { panic!() };
+        let TypedExpKind::RecordLit { fields, .. } = &dados.kind else { panic!("{:?}", dados.kind) };
+        let nomes: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(nomes, ["id", "descricao", "valor", "pago", "categoria_id", "categoria", "nota", "criado_em"]);
+        assert!(matches!(fields[6].1.kind, TypedExpKind::Nil), "{:?}", fields[6].1.kind);
+    }
+
+    #[test]
+    fn t151_erros_do_active_record_com_posicao() {
+        let corpo = |linhas: &str| {
+            format!(
+                "{T151_BASE}function f(dados: Novo, g: Gasto)\n{linhas}\nend\nfunction main(args: {{string}}): integer\n    return 0\nend\n"
+            )
+        };
+        let com_record = |campos: &str, linha: &str| {
+            format!(
+                "{T151_BASE}record X\n{campos}\nend\nfunction f(x: X)\n{linha}\nend\nfunction main(args: {{string}}): integer\n    return 0\nend\n"
+            )
+        };
+        let casos: &[(String, &str, (usize, usize))] = &[
+            (corpo("    local h = Gasto.onde(pago).criar(dados)"), "`criar` vale no modelo (`Gasto.criar(...)`), e não numa consulta.", (19, 37)),
+            (corpo("    local h = Gasto.criar(1)"), "`criar` recebe um literal de 'Gasto', um 'Gasto' ou um record com os campos dele, e o valor é integer.", (19, 27)),
+            (
+                com_record("    descricao: string\n    nota: string?", "    local h = Gasto.criar(x)"),
+                "`Gasto.criar` com 'X': 'nota' é `privado` em 'Gasto' e não vem em massa: preencha-o no programa.",
+                (23, 27),
+            ),
+            (
+                com_record("    descricao: string", "    local h = Gasto.criar(x)"),
+                "`Gasto.criar` com 'X': 'X' não tem o campo 'valor', que 'Gasto' exige.",
+                (22, 27),
+            ),
+            (
+                com_record("    descricao: string\n    valor: decimal\n    pago: boolean\n    cor: string", "    local h = Gasto.criar(x)"),
+                "`Gasto.criar` com 'X': 'Gasto' não tem o campo 'cor'.",
+                (25, 27),
+            ),
+            (
+                com_record("    descricao: string\n    valor: decimal\n    pago: boolean\n    criado_em: data_hora", "    local h = Gasto.criar(x)"),
+                "`Gasto.criar` com 'X': 'criado_em' é `automatico` em 'Gasto' e não vem em massa.",
+                (25, 27),
+            ),
+            (
+                com_record("    descricao: string\n    valor: decimal\n    pago: boolean\n    id: integer", "    local h = Gasto.criar(x)"),
+                "`Gasto.criar` com 'X': o `id` de 'Gasto' é do banco.",
+                (25, 27),
+            ),
+            (
+                com_record("    descricao: string\n    valor: decimal\n    pago: boolean\n    categoria: integer", "    local h = Gasto.criar(x)"),
+                "`Gasto.criar` com 'X': 'categoria' é relação de 'Gasto': o record traz a coluna, 'categoria_id'.",
+                (25, 27),
+            ),
+            (
+                com_record("    descricao: string\n    valor: string\n    pago: boolean", "    local h = Gasto.criar(x)"),
+                "`Gasto.criar` com 'X': 'valor' é string em 'X' e decimal em 'Gasto'.",
+                (24, 27),
+            ),
+            (
+                format!("{T151_BASE}function novo(): Novo\n    return {{descricao = \"a\", valor = 1.00, pago = true}}\nend\nfunction f()\n    local h = Gasto.criar(novo())\nend\nfunction main(args: {{string}}): integer\n    return 0\nend\n"),
+                "guarde os dados num `local` antes de `criar`: cada campo de 'Novo' é lido dele.",
+                (22, 31),
+            ),
+            (
+                corpo("    local c: Categoria = {nome = \"a\"}\n    local h = Gasto.criar(c)"),
+                "'Categoria' é outro modelo: `Gasto.criar` recebe dados de 'Gasto'.",
+                (20, 27),
+            ),
+            (corpo("    local xs = Gasto.com(descricao).todos()"), "'descricao' é coluna de 'Gasto', e não relação: as relações de 'Gasto' são `categoria`.", (19, 26)),
+            (corpo("    local xs = Gasto.com(tags).todos()"), "'Gasto' não tem a relação 'tags': as relações de 'Gasto' são `categoria`.", (19, 26)),
+            (corpo("    local xs = Gasto.com().todos()"), "`com` precisa de ao menos uma relação: as relações de 'Gasto' são `categoria`.", (19, 25)),
+            (corpo("    local xs = Gasto.com(categoria, categoria).todos()"), "a relação 'categoria' já está no `com`.", (19, 37)),
+            (corpo("    local xs = Gasto.com(categoria.gastos).todos()"), "`com` recebe o nome de uma relação, um nível só", (19, 36)),
+            (corpo("    local xs = Gasto.agrupar(pago).com(categoria)"), "`com` carrega as relações de registros inteiros, e a consulta está agrupada.", (19, 39)),
+            (corpo("    local um? = Gasto.buscar(\"1\")"), "'buscar' recebe integer, e o valor é string.", (19, 30)),
+            (corpo("    local n = Gasto.atualizar(1)"), "`atualizar` recebe os campos com os valores novos, como `atualizar({pago = true})`.", (19, 31)),
+            (corpo("    local n = Gasto.atualizar({})"), "`atualizar` precisa de ao menos um campo.", (19, 31)),
+            (corpo("    local n = Gasto.atualizar({id = 1})"), "o `id` de um registro não muda.", (19, 32)),
+            (corpo("    local n = Gasto.atualizar({categoria = nil})"), "'categoria' é relação de 'Gasto': atualize a coluna 'categoria_id'.", (19, 32)),
+            (corpo("    local n = Gasto.atualizar({cor = 1})"), "'Gasto' não tem o campo 'cor'.", (19, 32)),
+            (corpo("    local n = Gasto.atualizar({valor = \"x\"})"), "o campo 'valor' de 'Gasto' é decimal, e o valor é string.", (19, 40)),
+            (corpo("    local n = Gasto.atualizar({pago = true, pago = false})"), "o campo 'pago' aparece duas vezes no `atualizar`.", (19, 45)),
+            (corpo("    local n = Gasto.agrupar(pago).atualizar({pago = true})"), "a consulta está agrupada (pago) e termina em `selecionar`, e não em `atualizar`.", (19, 44)),
+            (corpo("    local n = Gasto.excluir(1)"), "'excluir' espera 0 argumento(s), mas recebeu 1.", (19, 28)),
+            (
+                corpo("    g:salvar()"),
+                "`salvar` muda 'g' (o `id` e o `automatico` de um registro novo), e um parâmetro não muda: copie-o num `local` antes (`local copia = g`).",
+                (19, 6),
+            ),
+            (corpo("    g.salvar()"), "o método de um registro de 'Gasto' vai com dois-pontos: escreva ':salvar()', e não '.salvar()'.", (19, 13)),
+            (corpo("    local h? = Gasto.buscar(1)\n    h:excluir()"), "o valor é Gasto? e pode ser nil: teste com `if ... ~= nil then` antes de `:excluir()`.", (20, 6)),
+            (corpo("    local h = g\n    h:salvar(1)"), "`salvar` não recebe argumentos.", (20, 6)),
+        ];
+        let mut errados = Vec::new();
+        for (fonte, esperado, (linha, coluna)) in casos {
+            let erros = check_source(fonte).expect_err(fonte);
+            let Some(erro) = erros.iter().find(|e| e.message.contains(esperado)) else {
+                errados.push(format!("{esperado}\n  => {}", mensagens(&erros)));
+                continue;
+            };
+            if (erro.loc.line, erro.loc.col) != (*linha, *coluna) {
+                errados.push(format!("{esperado}: em {}:{}", erro.loc.line, erro.loc.col));
+            }
+        }
+        assert!(errados.is_empty(), "{}", errados.join("\n"));
+    }
+
+    // ---- T152: efeitos `le`/`escreve`, `ligar` e `desligar` ----------------
+
+    /// 12 linhas: a função dos casos começa na 13, e o corpo na 14.
+    const T152_BASE: &str = "modelo Categoria\n    nome: string\n    gastos: {Gasto}\nend\n\
+        modelo Tag\n    nome: string\n    gastos: {Gasto}\nend\n\
+        modelo Gasto\n    categoria: Categoria\n    tags: {Tag}\nend\n";
+
+    #[test]
+    fn t152_efeitos_le_e_escreve_pelo_grafo() {
+        let fonte = format!(
+            "{T152_BASE}function conta(): integer\n    return Gasto.contar()\nend\n\
+             function grava(g: Gasto, t: Tag)\n    g:ligar(tags, t)\nend\n\
+             function os_dois(g: Gasto, t: Tag): integer\n    grava(g, t)\n    return conta()\nend\n\
+             function pura(): integer\n    return 1\nend\n\
+             function main(args: {{string}}): integer\n    return pura()\nend\n"
+        );
+        let programa = check_source(&fonte).unwrap_or_else(|e| panic!("{}", mensagens(&e)));
+        let efeitos = |nome: &str| {
+            programa
+                .iter()
+                .find_map(|t| match t {
+                    TypedTopLevel::Func { name, inferido, .. } if name == nome => Some(inferido.efeitos),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let banco = |nome: &str| (efeitos(nome).le, efeitos(nome).escreve);
+        assert_eq!(banco("conta"), (true, false));
+        assert_eq!(banco("grava"), (false, true));
+        assert_eq!(banco("os_dois"), (true, true));
+        assert_eq!(banco("pura"), (false, false));
+        assert!(efeitos("grava").assincrono && efeitos("grava").falivel);
+        // O componente não toca no banco: a mensagem diz o que a função faz.
+        let erros = check_source(&format!(
+            "{T152_BASE}function conta(): integer\n    return Gasto.contar()\nend\n\
+             componente Painel\n    prop n: integer\n    function total(): integer\n        return conta()\n    end\nend\n\
+             function main(args: {{string}}): integer\n    return 0\nend\n"
+        ))
+        .expect_err("componente com banco");
+        assert!(
+            mensagens(&erros).contains("no componente 'Painel', a função 'total' é assíncrona e falível, e lê o banco"),
+            "{}",
+            mensagens(&erros)
+        );
+    }
+
+    #[test]
+    fn t152_erros_de_ligar_com_posicao() {
+        let corpo = |linhas: &str| {
+            format!(
+                "{T152_BASE}function f(g: Gasto, t: Tag, c: Categoria)\n{linhas}\nend\nfunction main(args: {{string}}): integer\n    return 0\nend\n"
+            )
+        };
+        let casos: &[(String, &str, (usize, usize))] = &[
+            (corpo("    g:ligar(tags)"), "`ligar` recebe a relação muitos para muitos e o registro de lá, como `g:ligar(tags, x)`: as de 'Gasto' são `tags`.", (14, 6)),
+            (corpo("    g:ligar(\"tags\", t)"), "o primeiro argumento de `ligar` é o nome de uma relação muitos para muitos: as de 'Gasto' são `tags`.", (14, 13)),
+            (corpo("    g:ligar(cores, t)"), "'Gasto' não tem a relação 'cores': as de 'Gasto' são `tags`.", (14, 13)),
+            (corpo("    g:ligar(categoria, c)"), "'categoria' é \"pertence a\", e não muitos para muitos: mude 'categoria_id' e salve.", (14, 13)),
+            (corpo("    c:ligar(gastos, g)"), "'gastos' é \"tem muitos\", e não muitos para muitos: mude o 'categoria_id' do registro de 'Gasto' e salve-o.", (14, 13)),
+            (corpo("    c:ligar(x, g)"), "'Categoria' não tem a relação 'x': 'Categoria' não tem relação muitos para muitos.", (14, 13)),
+            (corpo("    g:desligar(tags, c)"), "`desligar(tags, ...)` recebe um registro de 'Tag', e o valor é Categoria.", (14, 22)),
+            (corpo("    local u? = Tag.buscar(1)\n    g:ligar(tags, u)"), "o valor é Tag? e pode ser nil: teste com `if ... ~= nil then` antes de `:ligar(...)`.", (15, 19)),
+            (corpo("    local h? = Gasto.buscar(1)\n    h:ligar(tags, t)"), "o valor é Gasto? e pode ser nil: teste com `if ... ~= nil then` antes de `:ligar(...)`.", (15, 6)),
+            (corpo("    g.ligar(tags, t)"), "o método de um registro de 'Gasto' vai com dois-pontos: escreva ':ligar(...)', e não '.ligar(...)'.", (14, 12)),
+        ];
+        let mut errados = Vec::new();
+        for (fonte, esperado, (linha, coluna)) in casos {
+            let erros = check_source(fonte).expect_err(fonte);
+            let Some(erro) = erros.iter().find(|e| e.message.contains(esperado)) else {
+                errados.push(format!("{esperado}\n  => {}", mensagens(&erros)));
+                continue;
+            };
+            if (erro.loc.line, erro.loc.col) != (*linha, *coluna) {
+                errados.push(format!("{esperado}: em {}:{}", erro.loc.line, erro.loc.col));
+            }
+        }
+        assert!(errados.is_empty(), "{}", errados.join("\n"));
+        // Num parâmetro, `ligar` vale: não muda o registro.
+        check_source(&corpo("    g:ligar(tags, t)\n    t:desligar(gastos, g)"))
+            .unwrap_or_else(|e| panic!("{}", mensagens(&e)));
     }
 }

@@ -1,0 +1,48 @@
+# Migração 0002_lancamentos, gerada por `titan migracao criar`.
+# `aplicar` roda as operações de cima para baixo; `reverter` desfaz de
+# baixo para cima, pela inversa de cada uma.
+
+[[operacao]]
+criar_tabela = "categoria"
+colunas = [
+    { nome = "id", tipo = "id" },
+    { nome = "dono_id", tipo = "inteiro", referencia = "usuario" },
+    { nome = "nome", tipo = "texto", maximo = 60 },
+    { nome = "palavras", tipo = "texto", maximo = 500, nulo = true },
+    { nome = "criado_em", tipo = "data_hora" },
+]
+
+[[operacao]]
+criar_tabela = "ganho"
+colunas = [
+    { nome = "id", tipo = "id" },
+    { nome = "dono_id", tipo = "inteiro", referencia = "usuario" },
+    { nome = "descricao", tipo = "texto", maximo = 200 },
+    { nome = "valor", tipo = "decimal", casas = 2 },
+    { nome = "dia", tipo = "data" },
+    { nome = "criado_em", tipo = "data_hora" },
+]
+
+[[operacao]]
+criar_tabela = "gasto"
+colunas = [
+    { nome = "id", tipo = "id" },
+    { nome = "dono_id", tipo = "inteiro", referencia = "usuario" },
+    { nome = "lugar", tipo = "texto", maximo = 80 },
+    { nome = "descricao", tipo = "texto", maximo = 200, nulo = true },
+    { nome = "valor", tipo = "decimal", casas = 2 },
+    { nome = "dia", tipo = "data" },
+    { nome = "categoria_id", tipo = "inteiro", nulo = true, referencia = "categoria" },
+    { nome = "recibo", tipo = "texto", maximo = 120, nulo = true },
+    { nome = "criado_em", tipo = "data_hora" },
+]
+
+[[operacao]]
+criar_indice = "ix_ganho_dia"
+tabela = "ganho"
+colunas = ["dia"]
+
+[[operacao]]
+criar_indice = "ix_gasto_dia"
+tabela = "gasto"
+colunas = ["dia"]

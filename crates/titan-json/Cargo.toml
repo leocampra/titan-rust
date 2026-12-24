@@ -1,0 +1,19 @@
+[package]
+name = "titan-json"
+description = "Capability `json` da linguagem Titan: records, enums, opcionais, arrays e maps em JSON e de volta."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# A feature `serde` dá ao `decimal` do runtime a forma JSON (T146).
+titan-runtime = { workspace = true, features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+# Versões exatas: o `json.js` do alvo JS (T123, ADR 0036) reproduz o texto e
+# as mensagens destas versões, e o projeto gerado resolve as dependências por
+# conta própria — sem o `=`, um `serde_json` novo mudaria a saída de um lado
+# só (a 1.0.157 trocou o `ryu` pelo `zmij`: `1e16` virou `1e+16`). Atualizar
+# uma delas pede rodar de novo o oráculo JSON Rust × Node.
+serde_json = "=1.0.157"
+serde_path_to_error = "=0.1.20"

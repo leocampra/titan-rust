@@ -1,0 +1,204 @@
+-- Categorias (titan gerar recurso): a lista, o cadastro, o detalhe, a edição e a
+-- exclusão, em /categorias. O módulo é do programa: mude o que quiser.
+--
+-- Cada registro é de quem o criou: toda consulta começa pelo dono, e o de outra
+-- pessoa responde 404, como o que não existe.
+import web
+import texto
+import sessao
+import contas
+
+modelo Categoria
+    dono: contas.Usuario
+    nome: string          tamanho 1..60
+    palavras: string?     tamanho 1..500
+    criado_em: data_hora  automatico
+end
+
+-- O que o formulário manda. O dono não está aqui: é quem entrou, e nunca vem de
+-- fora.
+record DadosDeCategoria
+    nome: string       tamanho 1..60
+    palavras: string?  tamanho 1..500
+end
+
+componente CategoriasLista
+    prop categorias: {Categoria}
+    prop aviso: string?
+    prop pagina: integer
+    prop paginas: integer
+    visao "categorias_lista.html"
+    estilo "categorias.css"
+end
+
+componente CategoriasMostra
+    prop categoria: Categoria
+    prop aviso: string?
+    visao "categorias_mostra.html"
+    estilo "categorias.css"
+end
+
+componente CategoriasNovo
+    visao "categorias_novo.html"
+    estilo "categorias.css"
+end
+
+componente CategoriasEdita
+    prop categoria: Categoria
+    visao "categorias_edita.html"
+    estilo "categorias.css"
+end
+
+-- As sugeridas, para quem começa: o nome e as palavras que puxam um gasto.
+local function sugestoes(): {DadosDeCategoria}
+    return {
+        {nome = "Mercado", palavras = "mercado, supermercado, atacado, hortifruti, açougue, padaria, feira"},
+        {nome = "Restaurantes", palavras = "restaurante, lanchonete, pizzaria, hamburgueria, café, ifood, bar, sorveteria"},
+        {nome = "Transporte", palavras = "posto, combustível, gasolina, uber, 99, ônibus, metrô, estacionamento, pedágio, oficina"},
+        {nome = "Moradia", palavras = "aluguel, condomínio, energia, luz, água, gás, internet, iptu, material de construção"},
+        {nome = "Saúde", palavras = "farmácia, drogaria, médico, dentista, hospital, laboratório, plano de saúde, academia"},
+        {nome = "Educação", palavras = "escola, faculdade, curso, livraria, papelaria"},
+        {nome = "Lazer", palavras = "cinema, teatro, show, viagem, hotel, passagem, parque"},
+        {nome = "Assinaturas", palavras = "netflix, spotify, streaming, assinatura, celular"},
+        {nome = "Compras", palavras = "roupa, calçado, sapataria, loja, eletrônico, presente"}
+    }
+end
+
+-- As palavras de uma categoria: separadas por vírgula, sem maiúsculas nem
+-- acentos.
+local function palavras_de(c: Categoria): {string}
+    local lidas: {string} = {}
+    local escritas? = c.palavras
+    if escritas ~= nil then
+        for pedaco in texto.divide(escritas, ",") do
+            local limpa = texto.sem_acentos(texto.minusculas(texto.apara(pedaco)))
+            if limpa ~= "" then
+                lidas[#lidas + 1] = limpa
+            end
+        end
+    end
+    return lidas
+end
+
+-- Só letras e números, com um espaço em volta de cada palavra: assim "bar" não
+-- acha "barbearia".
+local function em_palavras(frase: string): string
+    local simples = texto.sem_acentos(texto.minusculas(frase))
+    local saida = " "
+    for i = 1, #simples do
+        local b = texto.byte(simples, i)
+        if b >= 48 and b <= 57 or b >= 97 and b <= 122 then
+            saida = saida .. texto.sub(simples, i, i)
+        elseif texto.sub(saida, #saida, #saida) ~= " " then
+            saida = saida .. " "
+        end
+    end
+    return saida .. " "
+end
+
+-- A categoria que as palavras de `frase` indicam. Com mais de uma, ganha a
+-- palavra mais comprida: "material de construção" diz mais que "loja".
+function pelas_palavras(lista: {Categoria}, frase: string): Categoria?
+    local onde_procurar = em_palavras(frase)
+    local achada: Categoria? = nil
+    local tamanho = 0
+    for c in lista do
+        for palavra in palavras_de(c) do
+            local procurada = em_palavras(palavra)
+            if #procurada > tamanho and texto.contem(onde_procurar, procurada) then
+                achada = c
+                tamanho = #procurada
+            end
+        end
+    end
+    return achada
+end
+
+function de(u: contas.Usuario): {Categoria}
+    return Categoria.onde(dono_id == u.id).ordenar(nome).limite(200).todos()
+end
+
+-- Só acrescenta as que faltam: quem já tem "Mercado" fica com a sua.
+function sugere(u: contas.Usuario): web.Resposta
+    local criadas = 0
+    for s in sugestoes() do
+        local nome_dela = s.nome
+        if not Categoria.onde(dono_id == u.id and nome == nome_dela).existe() then
+            Categoria.criar({dono_id = u.id, nome = nome_dela, palavras = s.palavras})
+            criadas = criadas + 1
+        end
+    end
+    sessao.avisa(criadas .. " categorias criadas. Mude as palavras de cada uma quando quiser.")
+    return web.redireciona(rota("categorias.lista"))
+end
+
+-- O registro `qual`, se é de quem entrou.
+local function acha(u: contas.Usuario, qual: integer): Categoria?
+    return Categoria.onde(dono_id == u.id and id == qual).primeiro()
+end
+
+function lista(u: contas.Usuario, pagina: integer?): CategoriasLista
+    local desta = 1
+    if pagina ~= nil and pagina > 1 then
+        desta = pagina
+    end
+    local total = Categoria.onde(dono_id == u.id).contar()
+    return {
+        categorias = Categoria.onde(dono_id == u.id).ordenar(nome).pagina(desta, 50).todos(),
+        aviso = sessao.aviso(),
+        pagina = desta,
+        paginas = (total + 49) // 50
+    }
+end
+
+function novo(u: contas.Usuario): CategoriasNovo
+    return {}
+end
+
+function cria(u: contas.Usuario, d: DadosDeCategoria): web.Resposta
+    local categoria = Categoria.criar({
+        dono_id = u.id,
+        nome = d.nome,
+        palavras = d.palavras
+    })
+    sessao.avisa(categoria.nome .. ": gravada.")
+    return web.redireciona(rota("categorias.lista"))
+end
+
+function mostra(u: contas.Usuario, id: integer): CategoriasMostra?
+    local categoria? = acha(u, id)
+    if categoria ~= nil then
+        return {categoria = categoria, aviso = sessao.aviso()}
+    end
+    return nil
+end
+
+function edita(u: contas.Usuario, id: integer): CategoriasEdita?
+    local categoria? = acha(u, id)
+    if categoria ~= nil then
+        return {categoria = categoria}
+    end
+    return nil
+end
+
+function atualiza(u: contas.Usuario, id: integer, d: DadosDeCategoria): web.Resposta?
+    local categoria? = acha(u, id)
+    if categoria ~= nil then
+        categoria.nome = d.nome
+        categoria.palavras = d.palavras
+        categoria:salvar()
+        sessao.avisa("Alterações gravadas.")
+        return web.redireciona(rota("categorias.mostra", categoria.id))
+    end
+    return nil
+end
+
+function remove(u: contas.Usuario, id: integer): web.Resposta?
+    local categoria? = acha(u, id)
+    if categoria ~= nil then
+        categoria:excluir()
+        sessao.avisa("Excluído.")
+        return web.redireciona(rota("categorias.lista"))
+    end
+    return nil
+end

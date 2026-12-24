@@ -1,0 +1,98 @@
+:root {
+  --fundo: #f7f7f8;
+  --cartao: #ffffff;
+  --texto: #1d1d22;
+  --suave: #62626e;
+  --borda: #e2e2e7;
+  --get: #1f7a4d;
+  --post: #2456a6;
+  --put: #8a5a00;
+  --patch: #6b3fa0;
+  --delete: #b3261e;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fundo: #141417;
+    --cartao: #1d1d22;
+    --texto: #ececf1;
+    --suave: #a0a0ad;
+    --borda: #33333b;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  background: var(--fundo);
+  color: var(--texto);
+}
+header, main { max-width: 960px; margin: 0 auto; padding: 0 16px; }
+header { padding-top: 24px; }
+h1 { margin: 0; font-size: 24px; }
+.sub { margin: 4px 0 20px; color: var(--suave); }
+a { color: var(--post); }
+details.rota {
+  background: var(--cartao);
+  border: 1px solid var(--borda);
+  border-radius: 8px;
+  margin: 0 0 10px;
+}
+details.rota > summary {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 14px;
+  cursor: pointer;
+  list-style: none;
+}
+details.rota > summary::-webkit-details-marker { display: none; }
+.metodo {
+  min-width: 64px;
+  text-align: center;
+  font-weight: 700;
+  font-size: 12px;
+  color: #fff;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+.metodo.get { background: var(--get); }
+.metodo.post { background: var(--post); }
+.metodo.put { background: var(--put); }
+.metodo.patch { background: var(--patch); }
+.metodo.delete { background: var(--delete); }
+.caminho { font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; }
+.controlador { margin-left: auto; color: var(--suave); font-size: 13px; }
+.corpo { padding: 0 14px 14px; border-top: 1px solid var(--borda); }
+h3 { font-size: 14px; margin: 14px 0 6px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--borda); vertical-align: top; }
+pre {
+  background: var(--fundo);
+  border: 1px solid var(--borda);
+  border-radius: 6px;
+  padding: 8px 10px;
+  overflow: auto;
+  font-size: 12px;
+}
+.experimentar input, .experimentar textarea {
+  width: 100%;
+  font: 13px ui-monospace, Consolas, monospace;
+  padding: 4px 6px;
+  border: 1px solid var(--borda);
+  border-radius: 4px;
+  background: var(--cartao);
+  color: var(--texto);
+}
+.experimentar textarea { min-height: 90px; }
+.experimentar label { display: block; margin: 6px 0 2px; font-size: 13px; }
+button {
+  margin-top: 8px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 4px;
+  background: var(--post);
+  color: #fff;
+  cursor: pointer;
+}
+.erro { color: var(--delete); }

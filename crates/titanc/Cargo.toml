@@ -8,7 +8,41 @@ repository.workspace = true
 
 [dependencies]
 titan-runtime.workspace = true
+# O runtime JavaScript (T120), embutido como texto para o alvo JS (Fase 7).
+titan-cliente.workspace = true
+titan-esquema = { path = "../titan-esquema" }
 # Leitura do manifesto `titan.toml` (PRD.md, T79). Dependência do **workspace
 # do compilador**, nunca do `Cargo.toml` gerado por programa — mesma
 # disciplina que o ADR 0019 impôs às deps do LSP.
 toml = { version = "0.9", default-features = false, features = ["parse"] }
+# Confere, em tempo de compilação, a expressão regular de `formato "..."`
+# (T118) — o mesmo analisador que o crate `regex` usa em execução.
+regex-syntax = "0.8"
+# O CSS com escopo dos componentes (T141): lê, reescreve os seletores,
+# achata o aninhamento, põe os prefixos dos navegadores-alvo e minifica.
+# Dependência do compilador, nunca do projeto gerado. Versão exata: o
+# `Selector` vem do `parcel_selectors` dele, e a API ainda é alfa.
+lightningcss = { version = "=1.0.0-alpha.72", default-features = false, features = ["visitor"] }
+# O build do cliente para produção (T142): minificação do JS pelo oxc
+# (versões exatas: a API muda entre as 0.x), o hash do conteúdo no nome dos
+# arquivos e o `'sha256-...'` do importmap na CSP.
+oxc_allocator = "=0.162.0"
+oxc_parser = "=0.162.0"
+oxc_span = "=0.162.0"
+oxc_minifier = "=0.162.0"
+oxc_mangler = "=0.162.0"
+oxc_codegen = "=0.162.0"
+sha2 = "0.11"
+base64 = "0.22"
+
+[dev-dependencies]
+# O teste de integração da T150 prepara o SQLite que o programa gerado lê
+# (as tabelas escritas à mão, nos testes de antes das migrações da T153).
+titan-db = { path = "../titan-db" }
+tokio = { version = "1", features = ["rt"] }
+# T185: o provedor OpenID Connect de mentira (`titan-oidc/tests/apoio`), que
+# confere o PKCE e assina o token.
+ring = "0.17"
+base64 = "0.22"
+form_urlencoded = "1"
+serde_json = "1"

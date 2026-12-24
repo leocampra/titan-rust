@@ -1,10 +1,7 @@
-// Cliente VS Code para o titan-lsp (PRD.md, T51).
+// Cliente VS Code para o titan-lsp (PRD.md, T51 e T191).
 //
-// Sobe o binário `titan-lsp` (crates/titan-lsp, T48/T49/T50) via stdio e
-// negocia `positionEncoding: "utf-8"` — o servidor já anuncia isso em
-// `initialize` (main.rs), então basta o cliente aceitar; sem isso um
-// `.titan` com acento exporia posições erradas (o projeto inteiro escreve
-// em português).
+// Sobe o binário `titan-lsp` (crates/titan-lsp) via stdio. As posições vão em
+// UTF-16, o padrão do protocolo e o que o VS Code usa por dentro.
 
 import * as vscode from "vscode";
 import {
@@ -24,8 +21,24 @@ export function activate(context: vscode.ExtensionContext): void {
     args: [],
   };
 
+  // Um programa do Titan Web é mais que os `.titan`: o servidor confere os
+  // templates, o manifesto e as traduções junto. Num `.html` que não é de
+  // programa nenhum, ele não responde nada.
   const clientOptions: LanguageClientOptions = {
-    documentSelector: [{ scheme: "file", language: "titan" }],
+    documentSelector: [
+      { scheme: "file", language: "titan" },
+      { scheme: "file", language: "html" },
+      { scheme: "file", pattern: "**/titan.toml" },
+      { scheme: "file", pattern: "**/traducoes/*.toml" },
+    ],
+    // O que muda fora do editor: o git, um gerador da CLI.
+    synchronize: {
+      fileEvents: [
+        vscode.workspace.createFileSystemWatcher("**/*.{titan,html,css}"),
+        vscode.workspace.createFileSystemWatcher("**/titan.toml"),
+        vscode.workspace.createFileSystemWatcher("**/traducoes/*.toml"),
+      ],
+    },
   };
 
   client = new LanguageClient(

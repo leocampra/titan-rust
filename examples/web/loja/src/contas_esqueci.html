@@ -1,0 +1,13 @@
+<ui.Moldura titulo="Esqueci a senha">
+  <section class="conta">
+    <h1>Esqueci a senha</h1>
+    {#se aviso ~= ""}<p class="aviso">{aviso}</p>{/se}
+    <form acao={rota("contas.pede_senha")}>
+      <label for="email">E-mail da conta</label>
+      <input id="email" name="email" autocomplete="email">
+      {@erro email}
+      <button>Mandar o link</button>
+    </form>
+    <p><a href={rota("contas.entrar")}>Voltar para a entrada</a></p>
+  </section>
+</ui.Moldura>

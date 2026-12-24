@@ -1,0 +1,13 @@
+<ui.Moldura titulo={"Avaliar " .. produto.nome}>
+  <p class="trilha"><a href={rota("detalhe", produto.id)}>{produto.nome}</a> › Avaliar</p>
+  <h1>Avaliar {produto.nome}</h1>
+  <form acao={rota("avalia", produto.id)} class="avaliacao">
+    <label for="nome">Seu nome</label>
+    <input id="nome" name="nome" autocomplete="name" value={quem}>
+    <label for="nota">Nota, de 1 a 5</label>
+    <input id="nota" name="nota" inputmode="numeric">
+    <label for="comentario">Comentário (opcional)</label>
+    <textarea id="comentario" name="comentario" rows="4"></textarea>
+    <button>Enviar avaliação</button>
+  </form>
+</ui.Moldura>

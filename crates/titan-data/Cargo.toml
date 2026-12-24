@@ -7,4 +7,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-polars = { version = "0.51", features = ["lazy", "csv"] }
+titan-runtime = { workspace = true }
+# Fork do Polars ao lado deste repositório (ADR 0027).
+polars = { path = "../../../polars/crates/polars", features = ["lazy", "csv"] }
+# Executor de GPU (Fase 6, ADR 0028). Desligado por padrão até ser validado em
+# GPU real: compila C++ (OpenCL::Compute) e exige o ICD loader do OpenCL.
+titan-gpu = { path = "../titan-gpu", optional = true }
+
+[features]
+gpu = ["dep:titan-gpu"]

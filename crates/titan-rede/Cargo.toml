@@ -1,0 +1,24 @@
+[package]
+name = "titan-rede"
+description = "A rede do lado do servidor do Titan Web: o TLS e um cliente HTTP pequeno, para o armazenamento S3, o e-mail e o OIDC (Fatia 6)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# O mesmo hyper do axum (`titan-web`), do lado do cliente.
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+# O mesmo TLS do `titan-db`: rustls com o ring. As raízes são as do sistema
+# (uma CA própria entra por ali, ou por `SSL_CERT_FILE`) e as do Mozilla.
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
+http-body-util = "0.1"
+bytes = "1"
+tokio = { version = "1", default-features = false, features = ["fs", "io-util", "time", "rt", "net"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }

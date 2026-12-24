@@ -1,0 +1,21 @@
+[package]
+name = "titan-email"
+description = "Capability `email` da linguagem Titan: enviar e-mail por SMTP, ou escrevê-lo no log no desenvolvimento (Titan Web, Fatia 6)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+titan-runtime = { workspace = true }
+titan-rede = { path = "../titan-rede" }
+# A mensagem MIME (cabeçalhos em UTF-8, texto e HTML) e o SMTP com TLS, com o
+# mesmo rustls/ring do resto.
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "ring", "webpki-roots"] }
+percent-encoding = "2"
+getrandom = "0.3"
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

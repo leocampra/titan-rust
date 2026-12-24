@@ -1,0 +1,22 @@
+-- Os componentes de apresentação, sem estado: a moldura das páginas e o
+-- cartão de produto recebem filhos; o preço é o menor de todos. Cada um tem
+-- o seu CSS, com escopo: `.grade` aqui não pega a `.grade` de outro.
+import catalogo
+
+componente Moldura
+    prop titulo: string
+    visao "moldura.html"
+    estilo "moldura.css"
+end
+
+componente Cartao
+    prop produto: catalogo.Produto
+    visao "cartao.html"
+    estilo "cartao.css"
+end
+
+componente Preco
+    prop centavos: integer
+    visao "preco.html"
+    estilo "preco.css"
+end

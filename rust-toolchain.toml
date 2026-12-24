@@ -1,0 +1,6 @@
+# Toolchain fixado (ADR 0027): o fork do Polars em ../polars exige rustc >= 1.95.
+# O titanc grava uma cópia deste arquivo em cada projeto gerado, para que o
+# build do programa Titan use o mesmo compilador mesmo fora deste diretório.
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]

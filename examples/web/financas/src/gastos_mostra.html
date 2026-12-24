@@ -1,0 +1,23 @@
+<contas.Moldura titulo={gasto.lugar}>
+<section class="recurso">
+  <p><a href={rota("gastos.lista")}>Gastos</a></p>
+  <h1>{gasto.lugar}</h1>
+  {#se aviso ~= nil}<p class="aviso" role="status">{aviso}</p>{/se}
+  <dl>
+    <dt>Valor</dt><dd>{formata.moeda(gasto.valor, "BRL")}</dd>
+    <dt>Dia</dt><dd>{formata.data(gasto.dia)}</dd>
+    <dt>Categoria</dt><dd>{#se nome_de_categoria == nil}Sem categoria{:senao}{nome_de_categoria}{/se}</dd>
+    {#se gasto.descricao ~= nil}<dt>O que foi</dt><dd>{gasto.descricao}</dd>{/se}
+    {#se gasto.recibo ~= nil}<dt>Recibo</dt><dd><a href={rota("gastos.recibo", gasto.id)}>Abrir o recibo</a></dd>{/se}
+  </dl>
+  <p class="acoes"><a class="botao" href={rota("gastos.edita", gasto.id)}>Editar</a> <a href={rota("gastos.novo")}>Lançar outro</a></p>
+  <details>
+    <summary>Excluir</summary>
+    <form acao={rota("gastos.remove", gasto.id)}>
+      <p>Não há como desfazer. O recibo vai junto.</p>
+      {@erro id}
+      <button class="perigo">Excluir de vez</button>
+    </form>
+  </details>
+</section>
+</contas.Moldura>

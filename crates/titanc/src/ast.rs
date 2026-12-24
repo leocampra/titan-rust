@@ -64,6 +64,13 @@ pub enum Type {
         loc: Loc,
         basetype: Box<Type>,
     },
+    /// O campo de relação de um modelo (T148), que o parser nunca produz:
+    /// só a expansão do `modelo` no checker (`checker::modelo`) o escreve.
+    /// Não é uma aresta de recursão: o valor fica numa `Box`.
+    TypeRelacao {
+        loc: Loc,
+        basetype: Box<Type>,
+    },
 }
 
 /// Declarações de topo de arquivo (`ast.lua`: `TopLevel`).
@@ -103,6 +110,9 @@ pub enum TopLevel {
         loc: Loc,
         name: String,
         fields: Vec<Decl>,
+        /// As regras de validação de cada campo (T118), na mesma ordem de
+        /// `fields` — vazia para campo sem regra.
+        regras: Vec<Vec<Regra>>,
     },
     TopLevelImport {
         loc: Loc,
@@ -144,6 +154,318 @@ pub enum TopLevel {
         params: Vec<Decl>,
         rettypes: Vec<Type>,
     },
+    /// `rotas web|api ["/prefixo"] [com m1, m2] ... end` (Titan Web, T128):
+    /// a tabela de rotas do servidor. Não é Titan original: é a declaração
+    /// do framework web, e só existe no módulo principal (T129).
+    TopLevelRotas(Rotas),
+    /// `tarefas ... end` (Titan Web, T178): o que roda em segundo plano.
+    TopLevelTarefas(Tarefas),
+    /// `componente Nome ... end` (Titan Web, T135), **depois** do desaçúcar
+    /// do parser: as props viraram o `record Nome`, as props e o estado o
+    /// `record <Nome>Instancia`, o construtor a função associada
+    /// `<Nome>Instancia.novo(props)` e as funções, métodos da instância —
+    /// nós comuns, que os dois alvos já compilam. Este nó só guarda o que
+    /// o template e o build do cliente precisam saber.
+    TopLevelComponente(Componente),
+    /// `modelo Nome ... end` (Titan Web, T148): um record com os metadados
+    /// de uma tabela. A expansão é do checker, e não do parser: só ele sabe
+    /// se o tipo de um campo é outro modelo (relação), um enum (coluna de
+    /// texto) ou um record (erro). Ela acrescenta o `record Nome` antes deste
+    /// nó, que segue para os metadados (`TypedTopLevel::Modelo`).
+    TopLevelModelo(Modelo),
+}
+
+/// Um `modelo` como o parser o leu (T148).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Modelo {
+    pub loc: Loc,
+    pub nome: String,
+    /// `tabela "nome"`: o nome da tabela, quando não é o do modelo.
+    pub tabela: Option<(String, Loc)>,
+    pub campos: Vec<CampoDeModelo>,
+}
+
+/// Um campo de `modelo`: a declaração, as regras de validação e os
+/// modificadores de banco, na ordem em que vieram.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CampoDeModelo {
+    pub decl: Decl,
+    pub regras: Vec<Regra>,
+    pub modificadores: Vec<Modificador>,
+    /// `gastos: {Gasto} por categoria`: qual "pertence a" do outro modelo
+    /// esta relação inverte, quando ele tem mais de um.
+    pub por: Option<(String, Loc)>,
+}
+
+/// Um modificador de banco num campo de `modelo` (T148).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Modificador {
+    Unico(Loc),
+    Indice(Loc),
+    Privado(Loc),
+    Automatico(Loc),
+    /// `casas N`: as casas de um `decimal` na coluna.
+    Casas { loc: Loc, casas: i64 },
+}
+
+impl Modificador {
+    pub fn nome(&self) -> &'static str {
+        match self {
+            Modificador::Unico(_) => "unico",
+            Modificador::Indice(_) => "indice",
+            Modificador::Privado(_) => "privado",
+            Modificador::Automatico(_) => "automatico",
+            Modificador::Casas { .. } => "casas",
+        }
+    }
+
+    pub fn loc(&self) -> Loc {
+        match self {
+            Modificador::Unico(loc)
+            | Modificador::Indice(loc)
+            | Modificador::Privado(loc)
+            | Modificador::Automatico(loc)
+            | Modificador::Casas { loc, .. } => *loc,
+        }
+    }
+}
+
+/// O que sobra de um `componente` depois do desaçúcar (T135).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Componente {
+    pub loc: Loc,
+    pub nome: String,
+    /// O record interno com as props e o estado (`<Nome>Instancia`).
+    pub instancia: String,
+    pub props: Vec<Decl>,
+    pub estados: Vec<Decl>,
+    /// Os nomes das funções do componente (métodos da instância).
+    pub funcoes: Vec<String>,
+    /// Os parâmetros de cada função (T165): o evento sabe se ela recebe o
+    /// valor do campo (`valor: string`) ou a caixa marcada (`marcada:
+    /// boolean`).
+    pub assinaturas: std::collections::BTreeMap<String, Vec<Decl>>,
+    /// `visao "arquivo.html"`: o template, relativo ao `.titan`.
+    pub visao: Option<ArquivoDoComponente>,
+    /// `estilo "arquivo.css"`.
+    pub estilo: Option<ArquivoDoComponente>,
+    /// O template liga eventos (`onclick={f}`): dentro de outro template o
+    /// componente só funciona como ilha (T140). Preenchido pela leitura do
+    /// template.
+    pub interativo: bool,
+}
+
+/// O caminho de um `visao` ou `estilo`, como foi escrito, com a posição.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArquivoDoComponente {
+    pub loc: Loc,
+    pub caminho: String,
+}
+
+impl Componente {
+    /// O nome do record interno de um componente.
+    pub fn nome_da_instancia(nome: &str) -> String {
+        format!("{nome}Instancia")
+    }
+
+    /// A função que desenha o componente (T136): `ListaProdutos` →
+    /// `titan_render_lista_produtos`, em snake_case como as outras funções.
+    pub fn nome_do_render(nome: &str) -> String {
+        let mut saida = String::from("titan_render_");
+        for (i, c) in nome.chars().enumerate() {
+            if c.is_ascii_uppercase() {
+                if i > 0 {
+                    saida.push('_');
+                }
+                saida.push(c.to_ascii_lowercase());
+            } else {
+                saida.push(c);
+            }
+        }
+        saida
+    }
+}
+
+/// Uma declaração `rotas` (T128).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rotas {
+    pub loc: Loc,
+    pub tipo: TipoDeRotas,
+    /// O prefixo comum, `""` quando não escrito.
+    pub prefixo: String,
+    /// Os middlewares de `com ...`, na ordem: o primeiro roda primeiro.
+    pub middlewares: Vec<Referencia>,
+    pub itens: Vec<ItemDeRota>,
+}
+
+/// O bloco `tarefas` do módulo principal (T178, T179).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tarefas {
+    pub loc: Loc,
+    pub itens: Vec<ItemDeTarefa>,
+}
+
+/// `avisa -> contas.avisa`, `a_cada "1h" -> f` ou `todo_dia "03:00" -> f`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemDeTarefa {
+    pub loc: Loc,
+    /// O nome declarado ou, numa agendada, a repetição como foi escrita
+    /// (`a_cada 1h`).
+    pub nome: String,
+    pub quando: QuandoRoda,
+    pub destino: Referencia,
+}
+
+/// Quando uma tarefa roda.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuandoRoda {
+    /// Quando o programa a põe na fila, com `tarefa("nome", ...)`.
+    NaFila,
+    /// A cada tantos segundos.
+    ACada(i64),
+    /// Todo dia, na hora e no minuto.
+    TodoDia(u8, u8),
+}
+
+/// `rotas web` (páginas e formulários, que respondem HTML e redirecionam)
+/// ou `rotas api` (JSON, documentada no OpenAPI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TipoDeRotas {
+    Web,
+    Api,
+}
+
+impl TipoDeRotas {
+    pub fn nome(self) -> &'static str {
+        match self {
+            TipoDeRotas::Web => "web",
+            TipoDeRotas::Api => "api",
+        }
+    }
+}
+
+/// Uma função nomeada numa rota ou num `com`: `modulo.funcao`, ou só
+/// `funcao` quando é do próprio módulo principal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Referencia {
+    pub loc: Loc,
+    pub modulo: Option<String>,
+    pub nome: String,
+}
+
+impl std::fmt::Display for Referencia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.modulo {
+            Some(m) => write!(f, "{m}.{}", self.nome),
+            None => write!(f, "{}", self.nome),
+        }
+    }
+}
+
+/// O método HTTP de uma rota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Metodo {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl Metodo {
+    /// A palavra da declaração (`get`, ...), que é também o nome do método
+    /// em minúsculas.
+    pub fn palavra(self) -> &'static str {
+        match self {
+            Metodo::Get => "get",
+            Metodo::Post => "post",
+            Metodo::Put => "put",
+            Metodo::Patch => "patch",
+            Metodo::Delete => "delete",
+        }
+    }
+
+    pub fn de_palavra(palavra: &str) -> Option<Metodo> {
+        Some(match palavra {
+            "get" => Metodo::Get,
+            "post" => Metodo::Post,
+            "put" => Metodo::Put,
+            "patch" => Metodo::Patch,
+            "delete" => Metodo::Delete,
+            _ => return None,
+        })
+    }
+
+    /// O método como o HTTP o escreve (`GET`, ...).
+    pub fn http(self) -> &'static str {
+        match self {
+            Metodo::Get => "GET",
+            Metodo::Post => "POST",
+            Metodo::Put => "PUT",
+            Metodo::Patch => "PATCH",
+            Metodo::Delete => "DELETE",
+        }
+    }
+
+    /// O corpo da requisição carrega o record do controlador (`post`,
+    /// `put`, `patch`); nos outros, ele vem da query.
+    pub fn tem_corpo(self) -> bool {
+        matches!(self, Metodo::Post | Metodo::Put | Metodo::Patch)
+    }
+}
+
+/// Um item dentro de `rotas` ou de `grupo`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemDeRota {
+    /// `get "/tarefas/{id}" -> tarefas.mostra [como tela] [permite escrita]`.
+    Rota {
+        loc: Loc,
+        metodo: Metodo,
+        caminho: String,
+        destino: Referencia,
+        /// `como tela`: a rota responde com um componente (F3). Aceito
+        /// pela sintaxe desde já; o checker o recusa até a F3.
+        como_tela: bool,
+        /// `permite escrita` (T152): o `get` cujo controlador escreve no
+        /// banco, dito na própria rota, que o `titan rotas` mostra.
+        permite_escrita: bool,
+    },
+    /// `grupo "/admin" [com m] ... end`: prefixo e middlewares para os
+    /// itens de dentro, que podem ter outros grupos.
+    Grupo {
+        loc: Loc,
+        prefixo: String,
+        middlewares: Vec<Referencia>,
+        itens: Vec<ItemDeRota>,
+    },
+    /// `erro -> paginas.erro` (T166), só em `rotas web`: a página dos erros
+    /// para quem pede HTML, um componente que a função devolve.
+    Erro { loc: Loc, destino: Referencia },
+    /// `usuario -> contas.atual` (T172), uma vez no programa: a função que
+    /// diz quem fez a requisição. O parâmetro do tipo do usuário, num
+    /// controlador ou middleware, recebe o que ela devolve.
+    Usuario { loc: Loc, destino: Referencia },
+    /// `admin "/admin" -> contas.e_admin` (T182): o admin dos modelos. O
+    /// grafo o troca pelo grupo de rotas do módulo gerado
+    /// ([`crate::admin`]); o checker nunca o vê num programa inteiro.
+    Admin { loc: Loc, caminho: String, destino: Referencia },
+    /// `recurso "/tarefas" -> tarefas [apenas a, b | exceto a, b]`: as
+    /// rotas convencionais de um recurso, ligadas às funções do módulo.
+    Recurso {
+        loc: Loc,
+        caminho: String,
+        modulo: String,
+        modulo_loc: Loc,
+        filtro: Option<FiltroDeAcoes>,
+    },
+}
+
+/// `apenas ...` ou `exceto ...` de um `recurso`, com a posição de cada ação
+/// para o erro de uma ação que não existe.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FiltroDeAcoes {
+    Apenas(Vec<(String, Loc)>),
+    Exceto(Vec<(String, Loc)>),
 }
 
 /// Declaração de nome tipado (`ast.lua`: `Decl.Decl`).
@@ -156,6 +478,80 @@ pub struct Decl {
     pub name: String,
     pub r#type: Option<Type>,
     pub option: bool,
+}
+
+/// Uma regra de validação escrita depois do tipo de um campo de record
+/// (T118): `nome: string  tamanho 1..120, formato email`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Regra {
+    /// `tamanho a..b` ou `tamanho n` (`a == b`): caracteres de uma
+    /// `string`, itens de um array, entradas de um map.
+    Tamanho { loc: Loc, min: i64, max: i64 },
+    /// `minimo v`: número.
+    Minimo { loc: Loc, valor: Literal },
+    /// `maximo v`: número.
+    Maximo { loc: Loc, valor: Literal },
+    /// `formato email`, `formato url` ou `formato "regex"`.
+    Formato { loc: Loc, formato: Formato },
+    /// `um_de("a", "b")` ou `um_de(1, 2)`.
+    UmDe { loc: Loc, valores: Vec<Literal> },
+    /// `padrao v`: o valor do campo quando ele não vem (literal de record,
+    /// JSON, formulário).
+    Padrao { loc: Loc, valor: Literal },
+    /// `tamanho_maximo "5 MB"` (T175): o tamanho de um `web.Arquivo`, como
+    /// foi escrito ([`crate::regras::bytes_do_tamanho`] o lê).
+    TamanhoMaximo { loc: Loc, escrito: String },
+    /// `tipos "image/png", "image/jpeg"` (T175): os tipos aceitos de um
+    /// `web.Arquivo`, conferidos pelos bytes.
+    Tipos { loc: Loc, tipos: Vec<String> },
+}
+
+impl Regra {
+    /// O nome da regra como se escreve no fonte.
+    pub fn nome(&self) -> &'static str {
+        match self {
+            Regra::Tamanho { .. } => "tamanho",
+            Regra::Minimo { .. } => "minimo",
+            Regra::Maximo { .. } => "maximo",
+            Regra::Formato { .. } => "formato",
+            Regra::UmDe { .. } => "um_de",
+            Regra::Padrao { .. } => "padrao",
+            Regra::TamanhoMaximo { .. } => "tamanho_maximo",
+            Regra::Tipos { .. } => "tipos",
+        }
+    }
+
+    pub fn loc(&self) -> Loc {
+        match self {
+            Regra::Tamanho { loc, .. }
+            | Regra::Minimo { loc, .. }
+            | Regra::Maximo { loc, .. }
+            | Regra::Formato { loc, .. }
+            | Regra::UmDe { loc, .. }
+            | Regra::Padrao { loc, .. }
+            | Regra::TamanhoMaximo { loc, .. }
+            | Regra::Tipos { loc, .. } => *loc,
+        }
+    }
+}
+
+/// O formato de `formato ...` (T118).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Formato {
+    Email,
+    Url,
+    /// Expressão regular que precisa casar com o valor **inteiro**.
+    Regex(String),
+}
+
+/// Um literal dentro de uma regra (T118).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Literal {
+    Nil,
+    Boolean(bool),
+    Integer(i64),
+    Float(f64),
+    String(String),
 }
 
 /// Uma variante de [`TopLevel::TopLevelEnum`] (T74).
@@ -341,6 +737,8 @@ pub enum Exp {
     ExpFloat {
         loc: Loc,
         value: f64,
+        /// O literal como foi escrito (`32.90`), para o `decimal` (T146).
+        texto: String,
     },
     ExpString {
         loc: Loc,

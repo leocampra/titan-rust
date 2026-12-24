@@ -1,0 +1,13 @@
+.conta { max-width: 26rem; margin: 1rem auto; padding: 1.25rem; background: var(--superficie); border: 1px solid var(--linha); border-radius: 12px; }
+.conta form { display: grid; gap: 0.4rem; margin: 1rem 0; }
+.conta label { font-weight: 600; margin-top: 0.4rem; }
+.conta .marca { font-weight: normal; display: flex; gap: 0.4rem; align-items: center; }
+.conta input { padding: 0.5rem; font: inherit; color: var(--tinta); background: var(--superficie); border: 1px solid #8a8a8a; border-radius: 0.3rem; }
+.conta input[aria-invalid="true"] { border-color: var(--perigo); }
+.conta button { padding: 0.6rem; font: inherit; cursor: pointer; }
+.conta meter { width: 100%; }
+.conta .ver { justify-self: start; padding: 0.2rem 0.6rem; font-size: 0.875rem; }
+.conta .ver[aria-pressed="true"] { outline: 2px solid; }
+.conta .aviso { padding: 0.6rem; background: var(--aviso); border-radius: 0.3rem; }
+.conta a { color: var(--destaque); }
+.titan-erro { color: var(--perigo); font-size: 0.875rem; }

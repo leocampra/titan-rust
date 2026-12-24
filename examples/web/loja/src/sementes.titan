@@ -1,0 +1,39 @@
+-- As sementes da loja (T154): `./loja semear` roda a `semear()` numa
+-- transação. Rodar de novo não duplica: cada produto só entra se o nome
+-- ainda não está no catálogo.
+import catalogo
+import avaliacoes
+import contas
+
+-- Dentro de `onde`, `nome` é a coluna: o parâmetro tem outro nome.
+local function produto(n: string, descricao: string, categoria: string, centavos: integer)
+    if not catalogo.Produto.onde(nome == n).existe() then
+        catalogo.Produto.criar({nome = n, descricao = descricao, categoria = categoria, centavos = centavos, foto = nil})
+    end
+end
+
+-- Uma avaliação, pelo nome do produto; também não duplica.
+local function avaliacao(produto_nome: string, quem: string, nota: integer, comentario: string)
+    local p? = catalogo.Produto.onde(nome == produto_nome).primeiro()
+    if p ~= nil and not avaliacoes.ja_avaliou(p.id, quem) then
+        avaliacoes.cria(p.id, {nome = quem, nota = nota, comentario = comentario})
+    end
+end
+
+function semear()
+    produto("Café especial", "Torra média, notas de chocolate. 250 g.", "Mercearia", 3290)
+    produto("Chá verde", "Folhas inteiras, colheita da primavera. 100 g.", "Mercearia", 1850)
+    produto("Caneca de cerâmica", "Feita à mão, 300 ml.", "Casa", 5900)
+    produto("Coador de pano", "Algodão cru, reutilizável.", "Casa", 705)
+    produto("Caderno pontilhado", "A5, 160 páginas, capa dura.", "Papelaria", 4200)
+    produto("Lápis 6B", "Grafite macio para esboços.", "Papelaria", 390)
+    avaliacao("Caderno pontilhado", "Marta", 5, "O papel aguenta caneta-tinteiro.")
+    avaliacao("Caderno pontilhado", "João", 4, "")
+    -- Quem administra: cadastre-se na loja com este e-mail, confirme-o e rode
+    -- `./loja semear` de novo. Sem a confirmação não vale: qualquer um pode
+    -- digitar o e-mail de outra pessoa.
+    local dona? = contas.Usuario.onde(email == "dona@loja.exemplo" and email_confirmado == true).primeiro()
+    if dona ~= nil then
+        contas.concede(dona, "administradores", contas.AdministrarContas)
+    end
+end

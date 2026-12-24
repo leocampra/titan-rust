@@ -1,0 +1,28 @@
+# Migração 0001_inicial, gerada por `titan migracao criar`.
+# `aplicar` roda as operações de cima para baixo; `reverter` desfaz de
+# baixo para cima, pela inversa de cada uma.
+
+[[operacao]]
+criar_tabela = "pedido"
+colunas = [
+    { nome = "id", tipo = "id" },
+    { nome = "cliente", tipo = "texto", maximo = 60 },
+    { nome = "produto_id", tipo = "inteiro" },
+    { nome = "quantidade", tipo = "inteiro" },
+    { nome = "total", tipo = "decimal", casas = 2 },
+]
+
+[[operacao]]
+criar_tabela = "produto"
+colunas = [
+    { nome = "id", tipo = "id" },
+    { nome = "nome", tipo = "texto", maximo = 80 },
+    { nome = "categoria", tipo = "texto", maximo = 40 },
+    { nome = "preco", tipo = "decimal", casas = 2 },
+    { nome = "estoque", tipo = "inteiro" },
+]
+
+[[operacao]]
+criar_indice = "ix_produto_categoria"
+tabela = "produto"
+colunas = ["categoria"]

@@ -1,0 +1,9 @@
+{
+  "name": "titan-cliente",
+  "private": true,
+  "description": "Runtime JavaScript do Titan (alvo cliente do titanc).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

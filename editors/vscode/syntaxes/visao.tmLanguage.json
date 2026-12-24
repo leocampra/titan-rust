@@ -1,0 +1,83 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Titan (templates)",
+  "scopeName": "text.html.titan.visao",
+  "comment": "O que um template do Titan Web põe no HTML: {exp}, {#se}, {#para}, {@erro}. Injetada na gramática do HTML, vale em todo .html; por isso {{x}}, de outros frameworks, fica de fora.",
+  "injectionSelector": "L:text.html -comment -meta.embedded.block -meta.attribute.event-handler -meta.embedded.titan",
+  "patterns": [
+    {
+      "include": "#bloco"
+    },
+    {
+      "include": "#expressao"
+    }
+  ],
+  "repository": {
+    "bloco": {
+      "name": "meta.embedded.titan",
+      "begin": "(\\{)(#(?:se|para)|:(?:senao(?:\\s+se)?|vazio)|/(?:se|para)|@(?:filhos|erro))\\b",
+      "beginCaptures": {
+        "1": {
+          "name": "punctuation.section.embedded.begin.titan"
+        },
+        "2": {
+          "name": "keyword.control.titan"
+        }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.end.titan"
+        }
+      },
+      "patterns": [
+        {
+          "name": "keyword.control.titan",
+          "match": "\\bem\\b"
+        },
+        {
+          "include": "#chaves"
+        },
+        {
+          "include": "source.titan"
+        }
+      ]
+    },
+    "expressao": {
+      "name": "meta.embedded.titan",
+      "begin": "(?<!\\{)\\{(?![{%])",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.begin.titan"
+        }
+      },
+      "end": "\\}",
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.section.embedded.end.titan"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#chaves"
+        },
+        {
+          "include": "source.titan"
+        }
+      ]
+    },
+    "chaves": {
+      "comment": "Um {a, b} dentro da expressão: o } dele não a fecha.",
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        {
+          "include": "#chaves"
+        },
+        {
+          "include": "source.titan"
+        }
+      ]
+    }
+  }
+}

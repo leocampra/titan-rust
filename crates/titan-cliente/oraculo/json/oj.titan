@@ -1,0 +1,57 @@
+import io
+import json
+
+record Item
+    nome: string
+    qtd: integer padrao 1
+    preco: float?
+end
+
+enum Forma
+    Ponto
+    Circulo(float)
+    Ret(float, float)
+    Grupo({Forma})
+    Talvez(integer?)
+    Rotulos({integer: string})
+end
+
+record Pedido
+    cliente: string
+    itens: {Item}
+    tags: {string: integer}
+    forma: Forma
+    ativo: boolean
+    nota: float
+end
+
+function main(args: {string}): integer
+    local tipo = args[1]
+    local texto = io.ler_arquivo(args[2])
+    if tipo == "item" then
+        local v = json.decodifica(texto) as Item
+        print(json.codifica(v))
+    elseif tipo == "forma" then
+        local v = json.decodifica(texto) as Forma
+        print(json.codifica(v))
+    elseif tipo == "pedido" then
+        local v = json.decodifica(texto) as Pedido
+        print(json.codifica(v))
+    elseif tipo == "mapa" then
+        local v = json.decodifica(texto) as {integer: string}
+        print(json.codifica(v))
+    elseif tipo == "inteiro" then
+        local v = json.decodifica(texto) as integer
+        print(json.codifica(v))
+    elseif tipo == "float" then
+        local v = json.decodifica(texto) as float
+        print(json.codifica(v))
+    elseif tipo == "texto" then
+        local v = json.decodifica(texto) as string
+        print(json.codifica(v))
+    elseif tipo == "lista" then
+        local v = json.decodifica(texto) as {float?}
+        print(json.codifica(v))
+    end
+    return 0
+end

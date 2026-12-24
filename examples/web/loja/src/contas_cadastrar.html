@@ -1,0 +1,21 @@
+<ui.Moldura titulo="Criar conta">
+  <section class="conta">
+    <h1>Criar conta</h1>
+    {#se aviso ~= ""}<p class="aviso">{aviso}</p>{/se}
+    <form acao={rota("contas.cadastra")}>
+      <label for="nome">Nome</label>
+      <input id="nome" name="nome" autocomplete="name">
+      {@erro nome}
+      <label for="email">E-mail</label>
+      <input id="email" name="email" autocomplete="email">
+      {@erro email}
+      <label for="senha">Senha (pelo menos 12 caracteres)</label>
+      <input id="senha" name="senha" type="password" autocomplete="new-password">
+      <meter data-titan-forca="senha" min="0" max="4" low="2" high="3" optimum="4" aria-label="Força da senha" hidden></meter>
+      <button class="ver" type="button" data-titan-mostra="senha" hidden>Ver a senha</button>
+      {@erro senha}
+      <button>Criar conta</button>
+    </form>
+    <p>Já tem conta? <a href={rota("contas.entrar")}>Entre</a>.</p>
+  </section>
+</ui.Moldura>

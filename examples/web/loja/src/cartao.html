@@ -1,0 +1,7 @@
+<article class="cartao">
+  {#se produto.foto ~= nil}<img class="foto" src={rota("fotos.mostra", produto.id)} alt="" loading="lazy">{/se}
+  <h2><a href={rota("detalhe", produto.id)}>{produto.nome}</a></h2>
+  <p class="categoria">{produto.categoria}</p>
+  <Preco centavos={produto.centavos} />
+  {@filhos}
+</article>

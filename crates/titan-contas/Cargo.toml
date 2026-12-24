@@ -1,0 +1,24 @@
+[package]
+name = "titan-contas"
+description = "Capabilities `senha`, `token` e `limite` da linguagem Titan: as primitivas da autenticação (Titan Web, Fatia 6)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+titan-runtime = { workspace = true }
+# T170: o resumo de senha com argon2id, no formato PHC (com o sal).
+argon2 = "0.6"
+# Os tokens assinados (HMAC-SHA256) e o resumo dos tokens guardados. As
+# mesmas versões do `titan-web` (digest 0.11).
+hmac = "0.13"
+sha2 = "0.11"
+base64 = "0.22"
+getrandom = "0.3"
+# O cálculo da senha roda fora do executor (`spawn_blocking`), com um
+# semáforo que limita quantos rodam ao mesmo tempo.
+tokio = { version = "1", default-features = false, features = ["rt", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

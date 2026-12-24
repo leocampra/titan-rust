@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{titulo} · Loja Titan</title>
+<link rel="icon" href="/publico/logo.svg">
+</head>
+<body>
+<header class="topo">
+  <a class="marca" href={rota("inicio")}><img src="/publico/logo.svg" alt="" width="28" height="28"> Loja Titan</a>
+  <nav><a href={rota("inicio")}>Produtos</a><a href={rota("sobre")}>Sobre</a><a href={rota("contas.conta")}>Minha conta</a></nav>
+</header>
+<main>{@filhos}</main>
+<footer class="rodape">Exemplo do Titan Web, com o catálogo no banco.</footer>
+</body>
+</html>

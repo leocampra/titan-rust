@@ -1,0 +1,10 @@
+[package]
+name = "titan-esquema"
+description = "O esquema do banco do Titan Web, sem conexão: dialetos, tipos de coluna, migrações (formato, replay e diferença) e o DDL de Postgres, MySQL e SQLite."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+toml = { version = "0.9", default-features = false, features = ["parse"] }

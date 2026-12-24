@@ -22,60 +22,92 @@
 //! caractere fora do BMP (ex. emoji, coberto em teste unitário) exigiria 2
 //! unidades UTF-16 e a conversão direta erraria a posição a partir dali.
 //!
-//! `checker::check` devolve `Vec<CheckError>` — todos os erros de tipo saem
-//! numa publicação só. `LexError`/`ParseError` param no primeiro erro; é uma
-//! limitação aceita nesta fase (ver PRD.md, T48).
+//! **O programa inteiro (Titan Web, T191).** Um documento é de um programa: o
+//! do `titan.toml` mais próximo, ou o arquivo sozinho. Cada mudança refaz a
+//! análise do programa todo ([`titanc::editor`]), com os textos abertos por
+//! cima dos do disco, e publica os problemas de **cada** arquivo no lugar
+//! dele: um campo que muda de nome no `modelo` aparece no template que o usa.
 //!
-//! **Hover, go-to-definition (T49) e autocomplete (T50)** precisam do texto
-//! do buffer numa posição arbitrária, não só no momento de
-//! `didOpen`/`didChange` — por isso `Backend` guarda o último texto de cada
-//! documento em `documents`. Hover/go-to-definition só respondem quando o
-//! buffer atual tipa sem erro (ver `analysis.rs`); autocomplete remenda o
-//! buffer antes de analisar, porque o texto no momento de completar quase
-//! nunca tipa (ver `completion.rs`).
+//! O hover, o ir para a definição (T49) e o completar (T50) usam a mesma
+//! análise. O completar a refaz com um remendo no texto, porque no momento de
+//! completar o arquivo quase nunca se lê (ver `completion.rs`).
+//!
+//! As análises rodam uma de cada vez, com o estado trancado: o `tower-lsp`
+//! atende os pedidos na ordem em que chegam, então um hover logo depois de uma
+//! mudança espera a análise dela. Se várias mudanças se acumulam, só a última
+//! analisa.
 
 mod analysis;
 mod completion;
 mod diagnostics;
 mod position;
+mod projeto;
+mod texto;
 
-use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use tokio::sync::Mutex;
 use tower_lsp::jsonrpc::Result as RpcResult;
 use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
-use diagnostics::compute_diagnostics;
+use position::{loc_to_position, position_to_loc};
+use projeto::{Estado, caminho_de};
 
 struct Backend {
     client: Client,
-    /// Último texto conhecido de cada documento aberto, por URI — hover e
-    /// go-to-definition (T49) reanalisam a partir daqui, já que os pedidos
-    /// do LSP para esses métodos carregam só a posição, não o texto.
-    documents: Mutex<HashMap<Url, String>>,
+    estado: Mutex<Estado>,
 }
 
 impl Backend {
     fn new(client: Client) -> Self {
-        Backend {
-            client,
-            documents: Mutex::new(HashMap::new()),
+        Backend { client, estado: Mutex::default() }
+    }
+
+    /// Confere o programa do arquivo e publica os problemas, se nenhuma outra
+    /// mudança chegou depois da de número `vez`.
+    async fn publica(&self, caminho: &Path, vez: u64) {
+        let mut estado = self.estado.lock().await;
+        if estado.mudancas != vez {
+            return;
+        }
+        for (uri, problemas) in estado.confere(caminho) {
+            self.client.publish_diagnostics(uri, problemas, None).await;
         }
     }
 
-    async fn publish_for(&self, uri: Url, text: &str) {
-        let diagnostics = compute_diagnostics(text);
-        self.client
-            .publish_diagnostics(uri, diagnostics, None)
-            .await;
+    async fn muda(&self, uri: Url, texto: String) {
+        let (caminho, vez) = {
+            let mut estado = self.estado.lock().await;
+            (estado.abre(uri, texto), estado.mudancas)
+        };
+        self.publica(&caminho, vez).await;
     }
 
-    async fn set_document(&self, uri: Url, text: String) {
-        self.publish_for(uri.clone(), &text).await;
-        self.documents.lock().await.insert(uri, text);
+    /// O nome sob o cursor, com o que se sabe dele.
+    async fn sob_o_cursor(&self, onde: &TextDocumentPositionParams) -> Option<(analysis::Achado, Range, Option<Location>)> {
+        let caminho = caminho_de(&onde.text_document.uri);
+        let mut estado = self.estado.lock().await;
+        let texto = estado.texto(&caminho)?;
+        let analise = estado.analise(&caminho)?;
+        let achado = analysis::sob_o_cursor(&analise, &caminho, &texto, position_to_loc(&texto, &onde.position))?;
+        let trecho = |texto: &str, inicio: titanc::ast::Loc, tamanho: usize| {
+            let fim = titanc::ast::Loc { line: inicio.line, col: inicio.col + tamanho };
+            Range { start: loc_to_position(texto, &inicio), end: loc_to_position(texto, &fim) }
+        };
+        let destino = achado.onde.as_ref().and_then(|(arquivo, loc)| {
+            let texto: PathBuf = arquivo.clone();
+            let fonte = estado.texto(&texto).unwrap_or_default();
+            Some(Location { uri: estado.uri(arquivo)?, range: trecho(&fonte, *loc, 0) })
+        });
+        let aqui = trecho(&texto, achado.inicio, achado.tamanho);
+        Some((achado, aqui, destino))
     }
 }
+
+/// O que abre a lista sozinho: o ponto, as aspas de um nome, a tag e o bloco
+/// de um template.
+const GATILHOS: &[&str] = &[".", "\"", "<", "#", "@"];
 
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
@@ -89,7 +121,7 @@ impl LanguageServer for Backend {
                 hover_provider: Some(HoverProviderCapability::Simple(true)),
                 definition_provider: Some(OneOf::Left(true)),
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(vec![".".to_string()]),
+                    trigger_characters: Some(GATILHOS.iter().map(|g| g.to_string()).collect()),
                     ..CompletionOptions::default()
                 }),
                 ..ServerCapabilities::default()
@@ -112,67 +144,62 @@ impl LanguageServer for Backend {
     }
 
     async fn did_open(&self, params: DidOpenTextDocumentParams) {
-        self.set_document(params.text_document.uri, params.text_document.text)
-            .await;
+        self.muda(params.text_document.uri, params.text_document.text).await;
     }
 
     async fn did_change(&self, params: DidChangeTextDocumentParams) {
         // Sincronização FULL (anunciada em `initialize`): a última mudança
         // sempre carrega o texto completo do documento.
         if let Some(change) = params.content_changes.into_iter().next_back() {
-            self.set_document(params.text_document.uri, change.text)
-                .await;
+            self.muda(params.text_document.uri, change.text).await;
         }
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
-        self.documents.lock().await.remove(&params.text_document.uri);
-        self.client
-            .publish_diagnostics(params.text_document.uri, Vec::new(), None)
-            .await;
+        let (caminho, vez) = {
+            let mut estado = self.estado.lock().await;
+            (estado.fecha(&params.text_document.uri), estado.mudancas)
+        };
+        self.publica(&caminho, vez).await;
+    }
+
+    /// Um arquivo do projeto mudou fora do editor (o `git`, um gerador da
+    /// CLI): todos os programas abertos são conferidos de novo.
+    async fn did_change_watched_files(&self, _params: DidChangeWatchedFilesParams) {
+        let (abertos, vez) = {
+            let mut estado = self.estado.lock().await;
+            estado.mudou_o_disco();
+            (estado.um_por_programa(), estado.mudancas)
+        };
+        for caminho in abertos {
+            self.publica(&caminho, vez).await;
+        }
     }
 
     async fn hover(&self, params: HoverParams) -> RpcResult<Option<Hover>> {
-        let uri = params.text_document_position_params.text_document.uri;
-        let position = params.text_document_position_params.position;
-        // Clona o texto e solta o lock antes de analisar: o mutex só
-        // protege o `HashMap`, não o trabalho de lex/parse/check, que não
-        // precisa serializar requisições de documentos diferentes.
-        let Some(text) = self.documents.lock().await.get(&uri).cloned() else {
-            return Ok(None);
-        };
-        let Some(checked) = analysis::analyze(&text) else {
-            return Ok(None);
-        };
-        Ok(analysis::hover_at(&checked, &text, position))
+        let achado = self.sob_o_cursor(&params.text_document_position_params).await;
+        Ok(achado.map(|(achado, aqui, _)| Hover {
+            contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value: achado.texto }),
+            range: Some(aqui),
+        }))
     }
 
     async fn goto_definition(
         &self,
         params: GotoDefinitionParams,
     ) -> RpcResult<Option<GotoDefinitionResponse>> {
-        let uri = params.text_document_position_params.text_document.uri;
-        let position = params.text_document_position_params.position;
-        let Some(text) = self.documents.lock().await.get(&uri).cloned() else {
-            return Ok(None);
-        };
-        let Some(checked) = analysis::analyze(&text) else {
-            return Ok(None);
-        };
-        Ok(
-            analysis::definition_at(&checked, &text, uri, position)
-                .map(GotoDefinitionResponse::Scalar),
-        )
+        let achado = self.sob_o_cursor(&params.text_document_position_params).await;
+        Ok(achado.and_then(|(_, _, destino)| destino).map(GotoDefinitionResponse::Scalar))
     }
 
     async fn completion(&self, params: CompletionParams) -> RpcResult<Option<CompletionResponse>> {
-        let uri = params.text_document_position.text_document.uri;
-        let position = params.text_document_position.position;
-        let Some(text) = self.documents.lock().await.get(&uri).cloned() else {
+        let caminho = caminho_de(&params.text_document_position.text_document.uri);
+        let mut estado = self.estado.lock().await;
+        let Some(texto) = estado.texto(&caminho) else {
             return Ok(None);
         };
-        let items = completion::complete(&text, position);
-        Ok(Some(CompletionResponse::Array(items)))
+        let cursor = position_to_loc(&texto, &params.text_document_position.position);
+        Ok(Some(CompletionResponse::Array(completion::completa(&mut estado, &caminho, &texto, cursor))))
     }
 }
 

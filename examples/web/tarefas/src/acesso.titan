@@ -1,0 +1,15 @@
+-- O middleware das rotas de administração: sem o token, 401; com ele, a
+-- requisição segue (`nil`).
+import web
+
+function exige_token(req: web.Requisicao): web.Resposta?
+    local token? = req.cabecalho("authorization")
+    if token ~= nil then
+        if token == "Bearer segredo" then
+            return nil
+        end
+    end
+    local r = web.json(401, "{\"erro\":\"token ausente ou inválido\"}")
+    r.define_cabecalho("www-authenticate", "Bearer")
+    return r
+end

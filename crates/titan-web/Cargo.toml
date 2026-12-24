@@ -1,0 +1,32 @@
+[package]
+name = "titan-web"
+description = "Capability `web` da linguagem Titan e runtime do servidor HTTP gerado (Titan Web, Fatia 2)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+titan-runtime = { workspace = true }
+titan-json = { path = "../titan-json" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "matched-path"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync", "time", "macros", "fs", "io-util"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tower-http = { version = "0.6", features = ["compression-gzip", "cors", "set-header", "request-id", "limit"] }
+http-body-util = "0.1"
+form_urlencoded = "1"
+# O envio de arquivos (T175): o `multipart/form-data` lido em pedaços.
+multer = "3"
+futures-core = "0.3"
+# O mesmo `serde_json` (e a mesma versão exata) do `titan-json`, para o log
+# e as respostas de erro.
+serde_json = "=1.0.157"
+# A sessão num cookie cifrado e autenticado (T160): XChaCha20-Poly1305, a
+# chave derivada de `TITAN_SEGREDO` por SHA-256 e o nonce do sistema.
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+sha2 = "0.11"
+getrandom = "0.3"
+base64 = "0.22"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

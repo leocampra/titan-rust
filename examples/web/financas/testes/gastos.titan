@@ -1,0 +1,207 @@
+-- Os testes de /gastos (titan gerar recurso): `titan testar gastos`. São do programa,
+-- como o módulo: mudou uma regra, mude o teste dela.
+import categorias
+import contas
+import formata
+import gastos
+import teste
+
+-- Uma pessoa, com um nome de três letras.
+local function pessoa(nome: string): contas.Usuario
+    return contas.Usuario.criar({nome = nome, email = nome .. "@exemplo.com", senha_resumo = nome})
+end
+
+local function navegador_de(u: contas.Usuario): teste.Navegador
+    local n = teste.navegador()
+    n:entra(u.id, u.versao_da_sessao)
+    return n
+end
+
+local function categoria_de_exemplo(u: contas.Usuario, nome: string): categorias.Categoria
+    return categorias.Categoria.criar({dono_id = u.id, nome = nome, palavras = nil})
+end
+
+local function preenchido(u: contas.Usuario): {string: string}
+    return {
+        ["lugar"] = "Um exemplo",
+        ["descricao"] = "Um exemplo",
+        ["valor"] = "1.50",
+        ["dia"] = "2026-01-31",
+        ["categoria_id"] = categoria_de_exemplo(u, "Ana").id .. ""
+    }
+end
+
+function teste_cria_e_mostra()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    teste.igual(n:abre("/gastos/novo").status, 200)
+    local r = n:envia("/gastos", preenchido(u))
+    teste.igual(r.destino, "/gastos/1")
+    teste.igual(gastos.Gasto.contar(), 1)
+    r = n:abre("/gastos/1")
+    teste.igual(r.status, 200)
+    teste.contem(r.corpo, formata.moeda(1.50, "BRL") .. " em Ana.")
+    teste.contem(r.corpo, "Um exemplo")
+    teste.igual(n:abre("/gastos").status, 200)
+end
+
+function teste_recusa_o_que_falta()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    local campos = preenchido(u)
+    campos["lugar"] = ""
+    local r = n:envia("/gastos", campos)
+    teste.igual(r.status, 422)
+    teste.confere(r.erros["lugar"] ~= "")
+    teste.igual(gastos.Gasto.contar(), 0)
+end
+
+function teste_edita_e_exclui()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    local campos = preenchido(u)
+    n:envia("/gastos", campos)
+    teste.igual(n:abre("/gastos/1/editar").status, 200)
+    campos["lugar"] = "Outro texto"
+    local r = n:envia_por("PUT", "/gastos/1", campos)
+    teste.igual(r.destino, "/gastos/1")
+    teste.igual(gastos.Gasto.onde(lugar == "Outro texto").contar(), 1)
+
+    r = n:envia_por("DELETE", "/gastos/1", {})
+    teste.igual(r.destino, "/gastos")
+    teste.igual(gastos.Gasto.contar(), 0)
+    teste.igual(n:abre("/gastos/1").status, 404)
+end
+
+function teste_quem_nao_entrou_nao_ve_nada()
+    local r = teste.navegador():abre("/gastos")
+    teste.confere(r.status == 303 or r.status == 401, "a página abriu sem entrar")
+end
+
+-- O registro da Ana não existe para a Bia: nem para ver, nem para mudar.
+function teste_o_de_outra_pessoa_e_404()
+    local u = pessoa("Ana")
+    navegador_de(u):envia("/gastos", preenchido(u))
+    teste.igual(gastos.Gasto.contar(), 1)
+    local bia = pessoa("Bia")
+    local n = navegador_de(bia)
+    teste.igual(n:abre("/gastos/1").status, 404)
+    teste.igual(n:abre("/gastos/1/editar").status, 404)
+    teste.igual(n:envia_por("PUT", "/gastos/1", preenchido(bia)).status, 404)
+    teste.igual(n:envia_por("DELETE", "/gastos/1", {}).status, 404)
+    teste.igual(gastos.Gasto.onde(dono_id == u.id).contar(), 1)
+    teste.contem(n:abre("/gastos").corpo, "Nada por aqui ainda.")
+end
+
+-- O número de `categoria` de outra pessoa, posto à mão no formulário, não passa.
+function teste_categoria_de_outra_pessoa_nao_vale()
+    local u = pessoa("Ana")
+    local campos = preenchido(u)
+    campos["categoria_id"] = categoria_de_exemplo(pessoa("Bia"), "Bia").id .. ""
+    local r = navegador_de(u):envia("/gastos", campos)
+    teste.igual(r.erros["categoria_id"], "escolha uma das opções")
+    teste.igual(gastos.Gasto.contar(), 0)
+end
+
+local function gasta(n: teste.Navegador, lugar: string, valor: string, dia: string)
+    local r = n:envia("/gastos", {["lugar"] = lugar, ["valor"] = valor, ["dia"] = dia, ["categoria_id"] = "", ["descricao"] = ""})
+    teste.igual(r.status, 303)
+end
+
+local function categoria_do_ultimo(u: contas.Usuario): string
+    local g? = gastos.Gasto.onde(dono_id == u.id).com(categoria).ordenar_desc(id).primeiro()
+    if g ~= nil then
+        local c? = g.categoria
+        if c ~= nil then
+            return c.nome
+        end
+    end
+    return ""
+end
+
+-- Primeiro valem as palavras; depois, o que a pessoa corrigiu.
+function teste_a_categoria_se_escolhe_sozinha_e_aprende()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    n:envia("/categorias/sugeridas", {})
+    gasta(n, "Padaria São João", "12.50", "2026-03-02")
+    teste.igual(categoria_do_ultimo(u), "Mercado")
+
+    local restaurantes? = categorias.Categoria.onde(dono_id == u.id and nome == "Restaurantes").primeiro()
+    if restaurantes ~= nil then
+        local r = n:envia_por("PUT", "/gastos/1", {
+            ["lugar"] = "Padaria São João",
+            ["valor"] = "12.50",
+            ["dia"] = "2026-03-02",
+            ["descricao"] = "",
+            ["categoria_id"] = "" .. restaurantes.id
+        })
+        teste.igual(r.destino, "/gastos/1")
+    end
+    -- Escrita de outro jeito, é a mesma padaria: a categoria e o nome de antes.
+    gasta(n, "PADARIA SAO JOAO ", "8.00", "2026-03-05")
+    teste.igual(categoria_do_ultimo(u), "Restaurantes")
+    teste.igual(gastos.Gasto.onde(lugar == "Padaria São João").contar(), 2)
+
+    gasta(n, "Lugar sem pista", "5.00", "2026-03-06")
+    teste.igual(categoria_do_ultimo(u), "")
+    teste.contem(n:abre("/gastos").corpo, "Escolher")
+end
+
+-- O que a Bia faz não ensina nada para a Ana.
+function teste_ninguem_aprende_com_os_outros()
+    local ana = pessoa("Ana")
+    local bia = pessoa("Bia")
+    local da_bia = categoria_de_exemplo(bia, "Da Bia")
+    gastos.Gasto.criar({
+        dono_id = bia.id,
+        lugar = "Quitanda",
+        descricao = nil,
+        recibo = nil,
+        valor = 3.00,
+        dia = "2026-03-01",
+        categoria_id = da_bia.id
+    })
+    gasta(navegador_de(ana), "quitanda", "4.00", "2026-03-02")
+    teste.igual(categoria_do_ultimo(ana), "")
+    teste.igual(gastos.Gasto.onde(lugar == "quitanda").contar(), 1)
+end
+
+-- O recibo é um arquivo de verdade, e só o dono o abre.
+function teste_o_recibo_e_so_do_dono()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    local campos = {["lugar"] = "Mercado", ["valor"] = "30.00", ["dia"] = "2026-03-02", ["categoria_id"] = "", ["descricao"] = ""}
+    local r = n:envia_arquivo("/gastos", campos, "recibo", "publico/icone.svg")
+    teste.igual(r.status, 422)
+    teste.confere(r.erros["recibo"] ~= "")
+    r = n:envia_arquivo("/gastos", campos, "recibo", "testes/recibo.png")
+    teste.igual(r.destino, "/gastos/1")
+    teste.contem(n:abre("/gastos/1").corpo, "Abrir o recibo")
+    r = n:abre("/gastos/1/recibo")
+    teste.igual(r.status, 200)
+    teste.igual(navegador_de(pessoa("Bia")):abre("/gastos/1/recibo").status, 404)
+    teste.confere(teste.navegador():abre("/gastos/1/recibo").status ~= 200)
+    n:envia_por("DELETE", "/gastos/1", {})
+    teste.igual(n:abre("/gastos/1/recibo").status, 404)
+end
+
+function teste_o_filtro_e_a_planilha()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    n:envia("/categorias/sugeridas", {})
+    gasta(n, "Padaria", "10.00", "2026-03-02")
+    gasta(n, "Lugar sem pista", "20.00", "2026-03-31")
+    gasta(n, "=SOMA(A1)", "30.00", "2026-04-01")
+    local r = n:abre("/gastos?mes=2026-03-01")
+    teste.contem(r.corpo, "Gastos de março de 2026")
+    teste.contem(r.corpo, "2 gastos, " .. formata.moeda(30.00, "BRL"))
+    r = n:abre("/gastos?mes=2026-03-01&sem=true")
+    teste.contem(r.corpo, "1 gasto, " .. formata.moeda(20.00, "BRL"))
+    r = n:abre("/planilha/gastos.csv")
+    teste.igual(r.status, 200)
+    teste.contem(r.corpo, "2026-03-02;\"Padaria\";\"\";\"Mercado\";10,00")
+    teste.contem(r.corpo, "\"'=SOMA(A1)\"")
+    -- A planilha de quem não lançou nada só tem o cabeçalho.
+    teste.igual(navegador_de(pessoa("Bia")):abre("/planilha/gastos.csv").corpo, "dia;lugar;descrição;categoria;valor")
+end

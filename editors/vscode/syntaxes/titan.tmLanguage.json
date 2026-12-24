@@ -7,6 +7,7 @@
     { "include": "#comments" },
     { "include": "#strings" },
     { "include": "#numbers" },
+    { "include": "#web" },
     { "include": "#keywords" },
     { "include": "#types" },
     { "include": "#capabilities" },
@@ -79,11 +80,11 @@
       "patterns": [
         {
           "name": "keyword.control.titan",
-          "match": "\\b(if|then|elseif|else|while|repeat|until|do|for|in|return|break|continue)\\b"
+          "match": "\\b(if|then|elseif|else|while|repeat|until|do|for|in|match|with|return|break|continue)\\b"
         },
         {
           "name": "keyword.other.titan",
-          "match": "\\b(function|local|end|record|as|import|foreign)\\b"
+          "match": "\\b(function|local|end|record|enum|as|import|foreign)\\b"
         },
         {
           "name": "keyword.operator.logical.titan",
@@ -99,7 +100,12 @@
       "patterns": [
         {
           "name": "storage.type.titan",
-          "match": "\\b(boolean|integer|float|string|value)\\b"
+          "match": "\\b(boolean|integer|float|decimal|string|value|data_hora)\\b"
+        },
+        {
+          "comment": "data também é uma capability: só é tipo depois de `:` ou dentro de `{}`",
+          "match": "(?<=:\\s|:|\\{)data\\b(?!\\s*[.=,])",
+          "name": "storage.type.titan"
         },
         {
           "name": "support.type.titan",
@@ -145,10 +151,78 @@
         }
       ]
     },
+    "web": {
+      "comment": "As declarações do Titan Web. Nenhuma destas palavras é reservada: valem só no lugar delas, e por isso cada regra olha o que vem em volta.",
+      "patterns": [
+        {
+          "comment": "componente Nome, modelo Nome",
+          "match": "^\\s*(componente|modelo)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.other.titan" },
+            "2": { "name": "entity.name.type.titan" }
+          }
+        },
+        {
+          "comment": "prop nome: tipo, estado nome: tipo",
+          "match": "^\\s*(prop|estado)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.other.titan" },
+            "2": { "name": "variable.other.property.titan" }
+          }
+        },
+        {
+          "comment": "visao \"x.html\", estilo \"x.css\"",
+          "match": "^\\s*(visao|estilo)\\b(?=\\s*[\"'\\[])",
+          "captures": { "1": { "name": "keyword.other.titan" } }
+        },
+        {
+          "comment": "rotas web, rotas api \"/api\"",
+          "match": "^\\s*(rotas)\\s+(web|api)\\b",
+          "captures": {
+            "1": { "name": "keyword.other.titan" },
+            "2": { "name": "storage.modifier.titan" }
+          }
+        },
+        {
+          "match": "^\\s*(tarefas)\\s*(?=$|--)",
+          "captures": { "1": { "name": "keyword.other.titan" } }
+        },
+        {
+          "comment": "get \"/\" -> f, grupo \"/x\", recurso \"/x\", admin \"/x\", a_cada \"1h\"",
+          "match": "^\\s*(get|post|put|patch|delete|grupo|recurso|admin|a_cada|todo_dia)\\b(?=\\s*[\"'])",
+          "captures": { "1": { "name": "keyword.other.titan" } }
+        },
+        {
+          "comment": "o alvo de uma rota ou de uma tarefa: -> modulo.funcao",
+          "match": "(->)\\s*(?:([a-z_][A-Za-z0-9_]*)(\\.))?([A-Za-z_][A-Za-z0-9_]*)\\b(?:\\s+(como)\\s+(tela)\\b)?",
+          "captures": {
+            "1": { "name": "keyword.operator.titan" },
+            "2": { "name": "entity.name.namespace.titan" },
+            "3": { "name": "punctuation.accessor.titan" },
+            "4": { "name": "entity.name.function.titan" },
+            "5": { "name": "keyword.other.titan" },
+            "6": { "name": "storage.modifier.titan" }
+          }
+        },
+        {
+          "comment": "grupo \"/x\" com middleware",
+          "match": "(?<=[\"'])\\s+(com)\\b(?=\\s+[a-z_])",
+          "captures": { "1": { "name": "keyword.other.titan" } }
+        },
+        {
+          "comment": "as regras e os modificadores de um campo: nome: string  tamanho 1..80, unico",
+          "match": "(?<=[A-Za-z0-9_}?,]\\s)\\s*\\b(?:(tamanho|minimo|maximo|formato|um_de|padrao|tamanho_maximo|tipos|casas)(?=\\s+[\"'0-9a-z{\\[-])|(unico|indice|privado|automatico)(?=\\s*(?:,|$|--)))\\b",
+          "captures": {
+            "1": { "name": "storage.modifier.titan" },
+            "2": { "name": "storage.modifier.titan" }
+          }
+        }
+      ]
+    },
     "records": {
       "patterns": [
         {
-          "match": "\\b(record)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "match": "\\b(record|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
           "captures": {
             "1": { "name": "keyword.other.titan" },
             "2": { "name": "entity.name.type.titan" }

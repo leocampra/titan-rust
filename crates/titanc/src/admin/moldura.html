@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{titulo} · Administração</title>
+</head>
+<body class="titan-admin">
+  <header><a href={rota("titan_admin.inicio")}>Administração</a> <a href="/">Voltar ao site</a></header>
+  <div class="corpo">
+    <nav aria-label="Modelos">
+<!-- modelos -->
+    </nav>
+    <main>
+      {#se aviso ~= ""}<p class="aviso" role="status">{aviso}</p>{/se}
+      {@filhos}
+    </main>
+  </div>
+</body>
+</html>

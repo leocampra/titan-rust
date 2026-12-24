@@ -4,7 +4,7 @@
 //! checker, codegen e driver (invocação do `cargo`) — e produz o executável
 //! nativo (PRD.md, T7).
 //!
-//! Uso: `titanc [--emit-rust] [--manifesto DIR|ARQUIVO] [--out DIR] [-v] [arquivo.titan]`
+//! Uso: `titanc [--alvo rust|js|ambos] [--node] [--emit-rust] [--emit-js] [--manifesto DIR|ARQUIVO] [--out DIR] [--gpu] [-v] [arquivo.titan]`
 //!
 //! O arquivo de entrada é obrigatório, **exceto** com `--manifesto`: ali o
 //! `pacote.principal` do `titan.toml` já diz por onde o programa começa
@@ -13,10 +13,10 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use titanc::driver::{self, Options};
+use titanc::driver::{self, Alvo, Options};
 
-const USO: &str =
-    "uso: titanc [--emit-rust] [--manifesto DIR|ARQUIVO] [--out DIR] [-v] [arquivo.titan]";
+const USO: &str = "uso: titanc [--alvo rust|js|ambos] [--node] [--emit-rust] [--emit-js] \
+                   [--manifesto DIR|ARQUIVO] [--out DIR] [--gpu] [-v] [arquivo.titan]";
 
 fn parse_args(argumentos: &[String]) -> Result<Options, String> {
     let mut input: Option<PathBuf> = None;
@@ -24,12 +24,34 @@ fn parse_args(argumentos: &[String]) -> Result<Options, String> {
     let mut out_dir: Option<PathBuf> = None;
     let mut emit_rust = false;
     let mut verbose = false;
+    let mut gpu = false;
+    let mut alvo = Alvo::Rust;
+    let mut node = false;
+    let mut emit_js = false;
 
     let mut it = argumentos.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--emit-rust" => emit_rust = true,
             "-v" => verbose = true,
+            "--gpu" => gpu = true,
+            "--node" => node = true,
+            "--emit-js" => emit_js = true,
+            "--alvo" => {
+                let valor = it.next().ok_or_else(|| {
+                    "'--alvo' precisa de 'rust', 'js' ou 'ambos' em seguida.".to_string()
+                })?;
+                alvo = match valor.as_str() {
+                    "rust" => Alvo::Rust,
+                    "js" => Alvo::Js,
+                    "ambos" => Alvo::Ambos,
+                    outro => {
+                        return Err(format!(
+                            "alvo desconhecido: '{outro}'; use 'rust', 'js' ou 'ambos'."
+                        ));
+                    }
+                };
+            }
             "--out" => {
                 let dir = it
                     .next()
@@ -69,6 +91,11 @@ fn parse_args(argumentos: &[String]) -> Result<Options, String> {
         out_dir,
         emit_rust,
         verbose,
+        gpu,
+        alvo,
+        node,
+        emit_js,
+        rapido: false,
     })
 }
 

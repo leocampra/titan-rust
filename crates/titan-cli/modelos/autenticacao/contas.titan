@@ -1,0 +1,490 @@
+-- As contas do site, geradas por `titan gerar autenticacao` (T173). O
+-- módulo é do programa: mude o que quiser. O framework dá as peças
+-- (`senha`, `token`, `limite`, `sessao.entra` e o `usuario -> contas.atual`
+-- das rotas), e aqui elas viram o cadastro, a entrada, a saída, a troca de
+-- senha, o "esqueci a senha" e a confirmação do e-mail.
+--
+-- Os e-mails saem pela fila (o bloco `tarefas` do módulo principal), por
+-- TITAN_SMTP_URL, e os links deles começam em TITAN_URL.
+import web
+import sessao
+import senha
+import token
+import limite
+import texto
+import json
+import email as correio
+
+-- A senha fica só como resumo (argon2id), e `privado` a deixa fora do JSON,
+-- das telas e das ilhas. A versão da sessão sobe quando a senha muda ou em
+-- "sair de todos os aparelhos": o cookie de antes deixa de valer.
+modelo Usuario
+    nome: string               tamanho 1..80
+    email: string              tamanho 3..254, formato email, unico
+    email_confirmado: boolean  padrao false
+    senha_resumo: string       privado
+    versao_da_sessao: integer  padrao 1
+    criado_em: data_hora       automatico
+    grupos: {Grupo}
+end
+
+-- A autorização: o usuário tem as permissões dos grupos em que está.
+-- Acrescente as permissões do programa ao enum; a coluna guarda o nome.
+enum Permissao
+    AdministrarContas
+end
+
+modelo Grupo
+    nome: string  tamanho 1..60, unico
+    usuarios: {Usuario}
+    concessoes: {Concessao}
+end
+
+-- Uma permissão dada a um grupo.
+modelo Concessao
+    grupo: Grupo
+    permissao: Permissao
+end
+
+-- O que cada formulário manda. As regras valem no navegador e no servidor.
+record Cadastro
+    nome: string   tamanho 1..80
+    email: string  tamanho 3..254, formato email
+    senha: string  tamanho 12..128
+end
+
+record Entrada
+    email: string     tamanho 1..254
+    senha: string     tamanho 1..128
+    lembrar: boolean
+    volta: string?
+end
+
+record TrocaDeSenha
+    atual: string  tamanho 1..128
+    nova: string   tamanho 12..128
+end
+
+record PedidoDeSenha
+    email: string  tamanho 3..254, formato email
+end
+
+record NovaSenha
+    passe: string  tamanho 1..1000
+    nova: string   tamanho 12..128
+end
+
+record Confirmacao
+    passe: string  tamanho 1..1000
+end
+
+-- O que vai dentro dos links dos e-mails, assinado (`token.assina`). O de
+-- trocar a senha leva a versão da sessão, que sobe na troca: por isso ele
+-- vale uma vez só. O de confirmar leva o e-mail: se ele mudar, não vale.
+record PasseDeSenha
+    id: integer
+    versao: integer
+end
+
+record PasseDeEmail
+    id: integer
+    email: string
+end
+
+componente Moldura
+    prop titulo: string
+    visao "contas_moldura.html"
+end
+
+componente Entrar
+    prop volta: string
+    prop aviso: string
+    visao "contas_entrar.html"
+    estilo "contas.css"
+end
+
+componente Cadastrar
+    prop aviso: string
+    visao "contas_cadastrar.html"
+    estilo "contas.css"
+end
+
+componente Esqueci
+    prop aviso: string
+    visao "contas_esqueci.html"
+    estilo "contas.css"
+end
+
+componente Redefinir
+    prop passe: string
+    prop vale: boolean
+    visao "contas_redefinir.html"
+    estilo "contas.css"
+end
+
+componente Confirmar
+    prop passe: string
+    visao "contas_confirmar.html"
+    estilo "contas.css"
+end
+
+componente Conta
+    prop nome: string
+    prop endereco: string
+    prop confirmado: boolean
+    prop aviso: string
+    visao "contas_conta.html"
+    estilo "contas.css"
+end
+
+-- Quem fez a requisição: o usuário da sessão, se a versão gravada no login
+-- ainda é a dele (trocar a senha tira os outros aparelhos da conta).
+function atual(req: web.Requisicao): Usuario?
+    local id? = sessao.usuario()
+    if id ~= nil then
+        local u? = Usuario.buscar(id)
+        if u ~= nil and u.versao_da_sessao == sessao.versao() then
+            return u
+        end
+    end
+    return nil
+end
+
+local function normaliza(endereco: string): string
+    return texto.minusculas(texto.apara(endereco))
+end
+
+-- O erro de quem escolhe uma das senhas mais usadas dos vazamentos
+-- (`senha.comum`): são as primeiras que quem testa senhas tenta.
+local function muito_usada(): string
+    return "esta senha é muito usada; escolha outra"
+end
+
+local function aviso(): string
+    local a? = sessao.aviso()
+    if a ~= nil then
+        return a
+    end
+    return ""
+end
+
+-- Para onde voltar depois de entrar: só um caminho deste site.
+local function destino(volta: string?): string
+    if volta ~= nil then
+        return web.caminho_local(volta)
+    end
+    return "/"
+end
+
+function entrar(volta: string?): Entrar
+    return {volta = destino(volta), aviso = aviso()}
+end
+
+-- O limite de tentativas, como o do Laravel: 5 por e-mail neste endereço a
+-- cada 5 minutos (zera quando entra), 20 por endereço (quem testa senhas
+-- de muitas contas) e 50 por e-mail por hora (quem testa uma conta de
+-- muitos endereços). Quem erra a senha de outra pessoa não a tranca fora,
+-- e cada chave tem o seu prefixo: um "e-mail" não vira a chave de um IP.
+local function pode_tentar(req: web.Requisicao, endereco: string): boolean
+    local ip = req:ip()
+    return limite.tenta("entrar:par:" .. ip .. " " .. endereco, 5, 300)
+        and limite.tenta("entrar:ip:" .. ip, 20, 300)
+        and limite.tenta("entrar:email:" .. endereco, 50, 3600)
+end
+
+-- A conferência da senha gasta o mesmo tempo com ou sem usuário, e a
+-- mensagem é a mesma: ninguém descobre quem tem conta.
+function entra(req: web.Requisicao, d: Entrada): web.Resposta
+    local endereco = normaliza(d.email)
+    if not pode_tentar(req, endereco) then
+        return web.invalido({["email"] = "muitas tentativas; espere alguns minutos e tente de novo"})
+    end
+    local u? = Usuario.onde(email == endereco).primeiro()
+    local resumo = ""
+    if u ~= nil then
+        resumo = u.senha_resumo
+    end
+    local certa = senha.confere(d.senha, resumo)
+    if u ~= nil and certa then
+        if senha.refazer(u.senha_resumo) then
+            u.senha_resumo = senha.resumo(d.senha)
+            u:salvar()
+        end
+        limite.zera("entrar:par:" .. req:ip() .. " " .. endereco)
+        sessao.entra(u.id, u.versao_da_sessao, d.lembrar)
+        sessao.avisa("Olá, " .. u.nome .. ".")
+        return web.redireciona(destino(d.volta))
+    end
+    return web.invalido({["senha"] = "e-mail ou senha incorretos"})
+end
+
+function cadastrar(): Cadastrar
+    return {aviso = aviso()}
+end
+
+function cadastra(req: web.Requisicao, d: Cadastro): web.Resposta
+    if not limite.tenta("cadastrar:ip:" .. req:ip(), 5, 3600) then
+        return web.invalido({["email"] = "muitos cadastros deste endereço; tente mais tarde"})
+    end
+    local endereco = normaliza(d.email)
+    if senha.comum(d.senha) then
+        return web.invalido({["senha"] = muito_usada()})
+    end
+    if Usuario.onde(email == endereco).existe() then
+        return web.invalido({["email"] = "já existe uma conta com este e-mail"})
+    end
+    local u = Usuario.criar({nome = d.nome, email = endereco, senha_resumo = senha.resumo(d.senha), versao_da_sessao = 1})
+    tarefa("contas_confirmacao", u.id)
+    sessao.entra(u.id, u.versao_da_sessao, false)
+    sessao.avisa("Conta criada. Olá, " .. u.nome .. ".")
+    return web.redireciona("/")
+end
+
+function sai(): web.Resposta
+    sessao.sai()
+    sessao.avisa("Você saiu.")
+    return web.redireciona("/")
+end
+
+function conta(u: Usuario): Conta
+    return {nome = u.nome, endereco = u.email, confirmado = u.email_confirmado, aviso = aviso()}
+end
+
+-- Se `u` tem a permissão `p` por algum dos grupos dele.
+function pode(u: Usuario, p: Permissao): boolean
+    local eu? = Usuario.com(grupos).buscar(u.id)
+    if eu ~= nil then
+        local ids: {integer} = {}
+        for g in eu.grupos do
+            ids[#ids + 1] = g.id
+        end
+        return #ids > 0 and Concessao.onde(grupo_id.em(ids) and permissao == p).existe()
+    end
+    return false
+end
+
+-- Põe `u` no grupo `nome_do_grupo`, e dá ao grupo a permissão `p`, criando
+-- o que falta (rodar de novo não duplica nada). É o que as sementes chamam
+-- para o primeiro administrador:
+--
+--     function semear()
+--         local u? = contas.Usuario.onde(email == "voce@exemplo.com").primeiro()
+--         if u ~= nil then
+--             contas.concede(u, "administradores", contas.AdministrarContas)
+--         end
+--     end
+function concede(u: Usuario, nome_do_grupo: string, p: Permissao)
+    if not Grupo.onde(nome == nome_do_grupo).existe() then
+        Grupo.criar({nome = nome_do_grupo})
+    end
+    local g? = Grupo.onde(nome == nome_do_grupo).primeiro()
+    if g ~= nil then
+        if not Concessao.onde(grupo_id == g.id and permissao == p).existe() then
+            Concessao.criar({grupo_id = g.id, permissao = p})
+        end
+        u:ligar(grupos, g)
+    end
+end
+
+-- O middleware das rotas que pedem uma permissão. Ele recebe o usuário
+-- pelo tipo (sem login, a rota já mandou para /entrar), e o 403 sai com a
+-- página de erro:
+--
+--     rotas web
+--         grupo "/admin" com contas.exige_admin
+--             get "/" -> admin.painel
+--         end
+--     end
+function exige_admin(u: Usuario): web.Resposta?
+    if pode(u, AdministrarContas) then
+        return nil
+    end
+    return web.proibido()
+end
+
+-- Quem entra no admin, a administração automática dos modelos:
+--
+--     rotas web
+--         admin "/admin" -> contas.e_admin
+--     end
+--
+-- Lá se vê e se muda tudo o que não é `privado`, inclusive os grupos de
+-- cada usuário: a permissão vale por qualquer outra.
+function e_admin(u: Usuario): boolean
+    return pode(u, AdministrarContas)
+end
+
+-- A política de um modelo do programa é uma função perto dele, e a consulta
+-- começa pelo dono, contra o IDOR (o de outro dá 404, e não 403: ninguém
+-- descobre o que existe):
+--
+--     function gasto(u: contas.Usuario, gasto_id: integer): web.Resposta
+--         local g? = Gasto.onde(dono_id == u.id and id == gasto_id).primeiro()
+--         if g == nil then
+--             return web.status(404)
+--         end
+--         ...
+--     end
+
+-- Trocar a senha sobe a versão da sessão: os outros aparelhos saem, e este
+-- entra de novo com a versão nova.
+function troca_senha(u: Usuario, d: TrocaDeSenha): web.Resposta
+    if not senha.confere(d.atual, u.senha_resumo) then
+        return web.invalido({["atual"] = "a senha atual não confere"})
+    end
+    if senha.comum(d.nova) then
+        return web.invalido({["nova"] = muito_usada()})
+    end
+    local eu = u
+    eu.senha_resumo = senha.resumo(d.nova)
+    eu.versao_da_sessao = eu.versao_da_sessao + 1
+    eu:salvar()
+    tarefa("contas_senha_trocada", eu.id)
+    sessao.entra(eu.id, eu.versao_da_sessao, false)
+    sessao.avisa("Senha trocada. Os outros aparelhos saíram da conta.")
+    return web.redireciona(rota("contas.conta"))
+end
+
+function sai_de_todos(u: Usuario): web.Resposta
+    local eu = u
+    eu.versao_da_sessao = eu.versao_da_sessao + 1
+    eu:salvar()
+    sessao.entra(eu.id, eu.versao_da_sessao, false)
+    sessao.avisa("Os outros aparelhos saíram da conta.")
+    return web.redireciona(rota("contas.conta"))
+end
+
+-- Esqueci a senha.
+
+function esqueci(): Esqueci
+    return {aviso = aviso()}
+end
+
+-- A resposta é a mesma com e sem conta. Quem procura o usuário é a tarefa:
+-- nem o tempo da resposta diz quem tem conta. Passado o limite por e-mail,
+-- o pedido é ignorado: ninguém enche a caixa de entrada de outra pessoa.
+function pede_senha(req: web.Requisicao, d: PedidoDeSenha): web.Resposta
+    local endereco = normaliza(d.email)
+    if not limite.tenta("senha:ip:" .. req:ip(), 10, 3600) then
+        return web.invalido({["email"] = "muitos pedidos deste endereço; tente mais tarde"})
+    end
+    if limite.tenta("senha:email:" .. endereco, 3, 3600) then
+        tarefa("contas_redefinicao", endereco)
+    end
+    sessao.avisa("Se há uma conta com este e-mail, o link para trocar a senha chega em instantes.")
+    return web.redireciona(rota("contas.esqueci"))
+end
+
+-- A tarefa: o link vale 1 hora.
+function envia_redefinicao(endereco: string)
+    local u? = Usuario.onde(email == endereco).primeiro()
+    if u ~= nil then
+        local p: PasseDeSenha = {id = u.id, versao = u.versao_da_sessao}
+        local passe = token.assina("trocar a senha", json.codifica(p), 60)
+        correio.envia({
+            para = u.email,
+            assunto = "Trocar a senha",
+            texto = "Olá, " .. u.nome .. ".\n\nPara escolher uma senha nova, abra este link em até 1 hora:\n\n"
+                .. web.url(rota("contas.redefinir") .. "?passe=" .. passe)
+                .. "\n\nSe não foi você quem pediu, ignore este e-mail: a senha continua a mesma.\n"
+        })
+    end
+end
+
+-- O usuário de um link de trocar a senha, se ele ainda vale.
+local function do_passe(passe: string): Usuario?
+    local dados? = token.confere("trocar a senha", passe)
+    if dados ~= nil then
+        local p = json.decodifica(dados) as PasseDeSenha
+        return Usuario.onde(id == p.id and versao_da_sessao == p.versao).primeiro()
+    end
+    return nil
+end
+
+function redefinir(passe: string?): Redefinir
+    if passe ~= nil then
+        return {passe = passe, vale = do_passe(passe) ~= nil}
+    end
+    return {passe = "", vale = false}
+end
+
+-- A troca confere a versão de novo ao gravar: dois envios do mesmo link ao
+-- mesmo tempo não valem os dois. Quem recebeu o link também confirmou o
+-- e-mail. Os aparelhos que estavam na conta saem.
+function redefine(d: NovaSenha): web.Resposta
+    if senha.comum(d.nova) then
+        return web.invalido({["nova"] = muito_usada()})
+    end
+    local u? = do_passe(d.passe)
+    if u ~= nil then
+        local trocadas = Usuario.onde(id == u.id and versao_da_sessao == u.versao_da_sessao).atualizar({
+            senha_resumo = senha.resumo(d.nova),
+            versao_da_sessao = u.versao_da_sessao + 1,
+            email_confirmado = true
+        })
+        if trocadas == 1 then
+            tarefa("contas_senha_trocada", u.id)
+            sessao.avisa("Senha trocada. Entre com a nova.")
+            return web.redireciona(rota("contas.entrar"))
+        end
+    end
+    return web.invalido({["nova"] = "este link venceu ou já foi usado; peça outro"})
+end
+
+-- A tarefa: o aviso de que a senha mudou, para quem não a mudou.
+function avisa_senha_trocada(id: integer)
+    local u? = Usuario.buscar(id)
+    if u ~= nil then
+        correio.envia({
+            para = u.email,
+            assunto = "A sua senha foi trocada",
+            texto = "Olá, " .. u.nome .. ".\n\nA senha da sua conta foi trocada agora.\n\nSe não foi você, "
+                .. "escolha outra em " .. web.url(rota("contas.esqueci")) .. "\n"
+        })
+    end
+end
+
+-- A confirmação do e-mail. A tarefa: o link vale 3 dias.
+function envia_confirmacao(id: integer)
+    local u? = Usuario.buscar(id)
+    if u ~= nil and not u.email_confirmado then
+        local p: PasseDeEmail = {id = u.id, email = u.email}
+        local passe = token.assina("confirmar o e-mail", json.codifica(p), 4320)
+        correio.envia({
+            para = u.email,
+            assunto = "Confirme o seu e-mail",
+            texto = "Olá, " .. u.nome .. ".\n\nPara confirmar que este e-mail é seu, abra:\n\n"
+                .. web.url(rota("contas.confirmar") .. "?passe=" .. passe)
+                .. "\n\nSe você não criou esta conta, ignore este e-mail.\n"
+        })
+    end
+end
+
+-- O link abre uma página com um botão, e só o botão confirma: um programa
+-- que abre os links dos e-mails para conferi-los não confirma nada.
+function confirmar(passe: string?): Confirmar
+    if passe ~= nil then
+        return {passe = passe}
+    end
+    return {passe = ""}
+end
+
+function confirma(d: Confirmacao): web.Resposta
+    local dados? = token.confere("confirmar o e-mail", d.passe)
+    if dados ~= nil then
+        local p = json.decodifica(dados) as PasseDeEmail
+        if Usuario.onde(id == p.id and email == p.email).atualizar({email_confirmado = true}) == 1 then
+            sessao.avisa("E-mail confirmado.")
+            return web.redireciona(rota("contas.conta"))
+        end
+    end
+    return web.invalido({["passe"] = "este link venceu; entre na conta e peça outro"})
+end
+
+function reenvia(u: Usuario): web.Resposta
+    if limite.tenta("confirmar:" .. u.id, 3, 3600) then
+        tarefa("contas_confirmacao", u.id)
+    end
+    sessao.avisa("Mandamos o link de confirmação para " .. u.email .. ".")
+    return web.redireciona(rota("contas.conta"))
+end

@@ -1,0 +1,15 @@
+import loja
+import paginas
+
+rotas api "/api"
+    get "/produtos" -> loja.lista
+    post "/pedidos" -> loja.pede
+end
+
+rotas web
+    get "/produtos" -> vitrine
+end
+
+function vitrine(c: string): paginas.Vitrine
+    return {categoria = c, produtos = loja.da_categoria(c, 50)}
+end

@@ -761,16 +761,17 @@ function checa_unop(ctx: Contexto, l: ast.Loc, op: string, sub: ast.Exp): T
         return TInvalido
     end
     if op == "#" then
-        -- `#` vale sobre array e sobre string, e sobre mais nada — map nao
-        -- tem tamanho no Titan.
+        -- `#` vale sobre array, string e (desde a T118) map — o numero de
+        -- entradas.
         match t with
             TArray(elem) then return TInteger
             TString then return TInteger
+            TMap(chave, valor) then return TInteger
             TValue then return TInteger
             TInvalido then return TInvalido
             _ then
                 local achado: string = tipo_para_texto(t)
-                registra(ctx.erros, l_sub, "`#` espera um array ou string, encontrado " .. achado .. ".")
+                registra(ctx.erros, l_sub, "`#` espera um array, string ou map, encontrado " .. achado .. ".")
                 return TInvalido
         end
     end
@@ -780,7 +781,9 @@ end
 
 -- `..` (checker.rs:3581): cada operando precisa ser string, integer ou
 -- float, e o resultado e sempre string. Decisao 4 da Fase 1 — o numero e
--- coagido a texto, o boolean nao.
+-- coagido a texto, o boolean nao. A mensagem e a do titanc, que tambem
+-- aceita decimal (T146), data e data_hora (T147); este checker nao conhece
+-- esses tipos, mas fala do mesmo jeito.
 function checa_concat(ctx: Contexto, partes: {ast.Exp}): T
     local ok: boolean = true
     for p in partes do
@@ -790,7 +793,7 @@ function checa_concat(ctx: Contexto, partes: {ast.Exp}): T
         if not aceita then
             local achado: string = tipo_para_texto(t)
             local l: ast.Loc = ast.loc_da_exp(p)
-            registra(ctx.erros, l, "operando de `..` precisa ser string, integer ou float, encontrado " .. achado .. ".")
+            registra(ctx.erros, l, "operando de `..` precisa ser string, integer, float, decimal, data ou data_hora, encontrado " .. achado .. ".")
             ok = false
         end
     end
@@ -1834,11 +1837,14 @@ end
 -- aceita e este checker nao — e o dia de checar um projeto inteiro (que e
 -- para onde a T88 aponta) e o dia de passar os nomes declarados para ca.
 function capabilities_disponiveis(): string
-    return "data, texto, io"
+    return "data, texto, io, tempo, decimal, json, web, sessao, senha, token, limite, arquivos, email, cache, idioma, formata, oidc"
 end
 
 function eh_capability(nome: string): boolean
-    return nome == "data" or nome == "texto" or nome == "io"
+    return nome == "data" or nome == "texto" or nome == "io" or nome == "tempo" or nome == "decimal"
+        or nome == "json" or nome == "web" or nome == "sessao" or nome == "senha" or nome == "token"
+        or nome == "limite" or nome == "arquivos" or nome == "email"
+        or nome == "cache" or nome == "idioma" or nome == "formata" or nome == "oidc"
 end
 
 -- Passada 1c: as assinaturas de topo — funcoes, variaveis de topo e os

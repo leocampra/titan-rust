@@ -31,7 +31,10 @@ use crate::ast::{
     Args, Decl, Exp, Field, FieldName, Loc, MatchArm, Pattern, Program, Stat, Then, TopLevel, Type,
     Var,
 };
+use crate::ast;
 use crate::lexer::{Token, TokenKind};
+
+mod componente;
 
 /// Erro sintático com posição (no espírito de
 /// `titan/titan-compiler/syntax_errors.lua`).
@@ -52,6 +55,57 @@ impl std::fmt::Display for ParseError {
 }
 
 impl std::error::Error for ParseError {}
+
+/// A sintaxe de um caminho de rota (T128). `prefixo` recusa a raiz
+/// sozinha (`"/"` como prefixo não muda nada: basta não escrever).
+pub fn confere_caminho(texto: &str, prefixo: bool) -> Result<(), String> {
+    if !texto.starts_with('/') {
+        return Err("um caminho começa com '/'.".to_string());
+    }
+    if texto == "/" {
+        return if prefixo {
+            Err("o prefixo '/' não muda nada; tire-o.".to_string())
+        } else {
+            Ok(())
+        };
+    }
+    if texto.ends_with('/') {
+        return Err("um caminho não termina com '/'.".to_string());
+    }
+    if let Some(c) = texto.chars().find(|c| c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '*' | ':')) {
+        return Err(format!("o caractere {c:?} não cabe num caminho de rota."));
+    }
+    for segmento in texto[1..].split('/') {
+        if segmento.is_empty() {
+            return Err("há um segmento vazio ('//').".to_string());
+        }
+        let abre = segmento.matches('{').count();
+        let fecha = segmento.matches('}').count();
+        if abre == 0 && fecha == 0 {
+            continue;
+        }
+        let nome = segmento
+            .strip_prefix('{')
+            .and_then(|r| r.strip_suffix('}'))
+            .filter(|_| abre == 1 && fecha == 1);
+        let Some(nome) = nome else {
+            return Err(format!(
+                "o parâmetro precisa ocupar um segmento inteiro, como '/{{id}}' (veio '{segmento}')."
+            ));
+        };
+        let valido = nome.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && nome.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !valido {
+            return Err(format!(
+                "'{{{nome}}}': o nome de um parâmetro usa minúsculas, dígitos e '_', e não começa com dígito."
+            ));
+        }
+    }
+    if prefixo && texto.contains('{') {
+        return Err("um prefixo não tem parâmetros; ponha-os nas rotas.".to_string());
+    }
+    Ok(())
+}
 
 /// Cursor sobre os tokens já lexados.
 struct Parser<'a> {
@@ -135,6 +189,22 @@ impl<'a> Parser<'a> {
     fn parse_program(&mut self) -> Result<Program, ParseError> {
         let mut toplevels = Vec::new();
         while !self.check(&TokenKind::Eof) {
+            // `componente` (T135) vira vários nós de uma vez: o desaçúcar.
+            if self.check_name("componente") && matches!(self.peek2().kind, TokenKind::Name(_)) {
+                let loc = self.loc();
+                self.advance();
+                let bruto = self.parse_componente(loc)?;
+                toplevels.extend(componente::desacucara(bruto)?);
+                continue;
+            }
+            // `modelo` (T148) também não é palavra reservada; a expansão em
+            // record é do checker.
+            if self.check_name("modelo") && matches!(self.peek2().kind, TokenKind::Name(_)) {
+                let loc = self.loc();
+                self.advance();
+                toplevels.push(TopLevel::TopLevelModelo(self.parse_modelo(loc)?));
+                continue;
+            }
             toplevels.push(self.parse_toplevel()?);
         }
         Ok(toplevels)
@@ -159,6 +229,19 @@ impl<'a> Parser<'a> {
             return self.parse_toplevel_foreign(loc);
         }
 
+        // `rotas` não é palavra reservada (T128): no topo do arquivo, um
+        // nome solto não começa nenhuma outra declaração.
+        if self.check_name("rotas") {
+            self.advance();
+            return self.parse_toplevel_rotas(loc);
+        }
+
+        // Nem `tarefas` (T178).
+        if self.check_name("tarefas") {
+            self.advance();
+            return self.parse_toplevel_tarefas(loc);
+        }
+
         let islocal = self.eat(&TokenKind::Local);
 
         if self.eat(&TokenKind::Function) {
@@ -171,8 +254,437 @@ impl<'a> Parser<'a> {
 
         Err(self.erro(
             "Esperava uma declaração de topo (`function`, `foreign function`, `import`, \
-             `local`, `record` ou `enum`) em vez disso.",
+             `local`, `record`, `enum`, `rotas`, `tarefas`, `componente` ou `modelo`) em vez disso.",
         ))
+    }
+
+    // ---- componente (Titan Web, T135) ------------------------------------
+
+    /// `componente Nome` seguido de `prop`, `estado`, `function`, `visao` e
+    /// `estilo`, em qualquer ordem, até o `end`. Nenhuma dessas palavras é
+    /// reservada: só valem aqui, seguidas de um nome (ou, em `visao` e
+    /// `estilo`, de uma string).
+    fn parse_componente(&mut self, loc: Loc) -> Result<componente::ComponenteBruto, ParseError> {
+        let (nome, nome_loc) = self.expect_name("Esperava o nome do componente após 'componente'.")?;
+        if !nome.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return Err(ParseError {
+                message: format!(
+                    "o nome de um componente começa com maiúscula ('{nome}'): é assim que o \
+                     template distingue `<{nome}>` de uma tag HTML."
+                ),
+                loc: nome_loc,
+            });
+        }
+        let mut bruto = componente::ComponenteBruto {
+            loc,
+            nome,
+            props: Vec::new(),
+            regras: Vec::new(),
+            estados: Vec::new(),
+            funcoes: Vec::new(),
+            visao: None,
+            estilo: None,
+        };
+        loop {
+            if self.check(&TokenKind::End) {
+                self.advance();
+                return Ok(bruto);
+            }
+            let item_loc = self.loc();
+            let seguido_de_nome = matches!(self.peek2().kind, TokenKind::Name(_));
+            let seguido_de_texto = matches!(self.peek2().kind, TokenKind::String(_));
+            if self.check_name("prop") && seguido_de_nome {
+                self.advance();
+                let decl = self.parse_decl_de_componente("prop")?;
+                bruto.regras.push(self.parse_regras()?);
+                bruto.props.push(decl);
+            } else if self.check_name("estado") && seguido_de_nome {
+                self.advance();
+                let decl = self.parse_decl_de_componente("estado")?;
+                self.expect(
+                    &TokenKind::Assign,
+                    &format!("Esperava '=' e o valor inicial do estado '{}'.", decl.name),
+                )?;
+                let valor = self.parse_exp()?;
+                bruto.estados.push((decl, valor));
+            } else if self.check(&TokenKind::Function) {
+                self.advance();
+                let (name, name_loc) =
+                    self.expect_name("Esperava um nome de função após 'function'.")?;
+                self.expect(&TokenKind::LParen, "Esperava '(' para a lista de parâmetros.")?;
+                let params = self.parse_param_list()?;
+                self.expect(
+                    &TokenKind::RParen,
+                    "Esperava ')' para fechar a lista de parâmetros.",
+                )?;
+                let rettypes = self.parse_rettypes_opt()?;
+                let block = self.parse_block()?;
+                self.expect(&TokenKind::End, "Esperava 'end' para fechar o corpo da função.")?;
+                bruto.funcoes.push(componente::FuncaoBruta {
+                    loc: name_loc,
+                    name,
+                    params,
+                    rettypes,
+                    block,
+                });
+            } else if (self.check_name("visao") || self.check_name("estilo")) && seguido_de_texto {
+                let TokenKind::Name(palavra) = self.advance().kind else {
+                    unreachable!()
+                };
+                let arq_loc = self.loc();
+                let TokenKind::String(caminho) = self.advance().kind else {
+                    unreachable!()
+                };
+                let alvo = if palavra == "visao" { &mut bruto.visao } else { &mut bruto.estilo };
+                if alvo.is_some() {
+                    return Err(ParseError {
+                        message: format!("o componente '{}' já tem um `{palavra}`.", bruto.nome),
+                        loc: item_loc,
+                    });
+                }
+                *alvo = Some(crate::ast::ArquivoDoComponente { loc: arq_loc, caminho });
+            } else if self.check(&TokenKind::Eof) {
+                return Err(self.erro("Esperava 'end' para fechar o 'componente'."));
+            } else {
+                return Err(self.erro(
+                    "Esperava `prop`, `estado`, `function`, `visao`, `estilo` ou 'end' dentro \
+                     do componente.",
+                ));
+            }
+            self.eat(&TokenKind::Semicolon);
+        }
+    }
+
+    /// `nome: Tipo` de uma prop ou de um estado, com a mensagem certa se o
+    /// tipo faltar.
+    fn parse_decl_de_componente(&mut self, o_que: &str) -> Result<Decl, ParseError> {
+        let (name, loc) = self.expect_name(&format!("Esperava o nome após '{o_que}'."))?;
+        self.expect(
+            &TokenKind::Colon,
+            &format!("Esperava ':' e o tipo de '{name}' (um `{o_que}` sempre declara o tipo)."),
+        )?;
+        let r#type = self.parse_type()?;
+        Ok(Decl { loc, name, r#type: Some(r#type), option: false })
+    }
+
+    // ---- rotas (Titan Web, T128) -----------------------------------------
+
+    /// O próximo token é o nome `nome`? As palavras de `rotas` (`get`,
+    /// `grupo`, `com`, `como`...) não são reservadas: só valem ali.
+    fn check_name(&self, nome: &str) -> bool {
+        matches!(&self.peek().kind, TokenKind::Name(n) if n == nome)
+    }
+
+    /// `rotas web|api ["/prefixo"] [com m1, m2] itens end`.
+    fn parse_toplevel_rotas(&mut self, loc: Loc) -> Result<TopLevel, ParseError> {
+        let tipo = if self.check_name("web") {
+            ast::TipoDeRotas::Web
+        } else if self.check_name("api") {
+            ast::TipoDeRotas::Api
+        } else {
+            return Err(self.erro(
+                "Esperava 'web' ou 'api' depois de 'rotas' (`rotas web` para páginas e \
+                 formulários, `rotas api` para JSON).",
+            ));
+        };
+        self.advance();
+        let prefixo = if matches!(self.peek().kind, TokenKind::String(_)) {
+            self.parse_caminho_de_rota(true)?
+        } else {
+            String::new()
+        };
+        let middlewares = self.parse_com()?;
+        let itens = self.parse_itens_de_rota("rotas")?;
+        self.expect(&TokenKind::End, "Esperava 'end' para fechar o 'rotas'.")?;
+        if itens.is_empty() {
+            return Err(ParseError {
+                message: "Uma declaração 'rotas' precisa de pelo menos uma rota.".to_string(),
+                loc,
+            });
+        }
+        Ok(TopLevel::TopLevelRotas(ast::Rotas {
+            loc,
+            tipo,
+            prefixo,
+            middlewares,
+            itens,
+        }))
+    }
+
+    /// `tarefas itens end` (T178, T179).
+    fn parse_toplevel_tarefas(&mut self, loc: Loc) -> Result<TopLevel, ParseError> {
+        let mut itens = Vec::new();
+        while !self.check(&TokenKind::End) && !self.check(&TokenKind::Eof) {
+            let item_loc = self.loc();
+            let (nome, _) = self.expect_name(
+                "Esperava uma tarefa (`nome -> funcao`, `a_cada \"1h\" -> funcao` ou `todo_dia \"03:00\" -> funcao`) \
+                 ou 'end' dentro de 'tarefas'.",
+            )?;
+            let (nome, quando) = if let TokenKind::String(texto) = &self.peek().kind {
+                let texto = texto.clone();
+                let quando = match nome.as_str() {
+                    "a_cada" => intervalo(&texto).map(ast::QuandoRoda::ACada),
+                    "todo_dia" => hora_do_dia(&texto).map(|(h, m)| ast::QuandoRoda::TodoDia(h, m)),
+                    _ => {
+                        return Err(self.erro(&format!(
+                            "Esperava '->' depois do nome da tarefa '{nome}' (só `a_cada` e `todo_dia` levam um texto)."
+                        )));
+                    }
+                }
+                .map_err(|m| self.erro(&m))?;
+                self.advance();
+                (format!("{nome} {texto}"), quando)
+            } else {
+                (nome, ast::QuandoRoda::NaFila)
+            };
+            self.parse_seta(&format!("Esperava '->' e a função da tarefa '{nome}'."))?;
+            let destino = self.parse_referencia("Esperava a função da tarefa depois de '->'.")?;
+            itens.push(ast::ItemDeTarefa { loc: item_loc, nome, quando, destino });
+            self.eat(&TokenKind::Semicolon);
+        }
+        self.expect(&TokenKind::End, "Esperava 'end' para fechar o 'tarefas'.")?;
+        if itens.is_empty() {
+            return Err(ParseError {
+                message: "Uma declaração 'tarefas' precisa de pelo menos uma tarefa.".to_string(),
+                loc,
+            });
+        }
+        Ok(TopLevel::TopLevelTarefas(ast::Tarefas { loc, itens }))
+    }
+
+    /// `com m1, m2`, ou nada.
+    fn parse_com(&mut self) -> Result<Vec<ast::Referencia>, ParseError> {
+        if !self.check_name("com") {
+            return Ok(Vec::new());
+        }
+        self.advance();
+        let mut lista = vec![self.parse_middleware("Esperava o nome de um middleware depois de 'com'.")?];
+        while self.eat(&TokenKind::Comma) {
+            lista.push(self.parse_middleware("Esperava o nome de um middleware depois da vírgula.")?);
+        }
+        Ok(lista)
+    }
+
+    /// Um middleware de `com`. `get "/x"` logo depois é a primeira rota, e
+    /// não um middleware chamado `get`: o `com` ficou sem nome.
+    fn parse_middleware(&mut self, mensagem: &str) -> Result<ast::Referencia, ParseError> {
+        let comeca_item = (matches!(&self.peek().kind, TokenKind::Name(n)
+            if ast::Metodo::de_palavra(n).is_some() || n == "grupo" || n == "recurso" || n == "admin")
+            && matches!(self.peek2().kind, TokenKind::String(_)))
+            || ((self.check_name("erro") || self.check_name("usuario"))
+                && matches!(self.peek2().kind, TokenKind::Minus));
+        if comeca_item {
+            return Err(self.erro(mensagem));
+        }
+        self.parse_referencia(mensagem)
+    }
+
+    /// `modulo.funcao` ou `funcao`.
+    fn parse_referencia(&mut self, mensagem: &str) -> Result<ast::Referencia, ParseError> {
+        let (primeiro, loc) = self.expect_name(mensagem)?;
+        if self.eat(&TokenKind::Dot) {
+            let (nome, _) = self.expect_name(&format!(
+                "Esperava o nome de uma função depois de '{primeiro}.'."
+            ))?;
+            Ok(ast::Referencia {
+                loc,
+                modulo: Some(primeiro),
+                nome,
+            })
+        } else {
+            Ok(ast::Referencia {
+                loc,
+                modulo: None,
+                nome: primeiro,
+            })
+        }
+    }
+
+    /// Os itens até o `end` de `rotas` ou de `grupo`.
+    fn parse_itens_de_rota(&mut self, dono: &str) -> Result<Vec<ast::ItemDeRota>, ParseError> {
+        let mut itens = Vec::new();
+        while !self.check(&TokenKind::End) && !self.check(&TokenKind::Eof) {
+            let loc = self.loc();
+            let palavra = match &self.peek().kind {
+                TokenKind::Name(n) => n.clone(),
+                _ => String::new(),
+            };
+            if let Some(metodo) = ast::Metodo::de_palavra(&palavra) {
+                self.advance();
+                itens.push(self.parse_rota(loc, metodo)?);
+            } else if palavra == "grupo" {
+                self.advance();
+                let prefixo = self.parse_caminho_de_rota(true)?;
+                let middlewares = self.parse_com()?;
+                let dentro = self.parse_itens_de_rota("grupo")?;
+                self.expect(&TokenKind::End, "Esperava 'end' para fechar o 'grupo'.")?;
+                if dentro.is_empty() {
+                    return Err(ParseError {
+                        message: "Um 'grupo' precisa de pelo menos uma rota.".to_string(),
+                        loc,
+                    });
+                }
+                itens.push(ast::ItemDeRota::Grupo {
+                    loc,
+                    prefixo,
+                    middlewares,
+                    itens: dentro,
+                });
+            } else if palavra == "recurso" {
+                self.advance();
+                itens.push(self.parse_recurso(loc)?);
+            } else if palavra == "erro" {
+                self.advance();
+                self.parse_seta("Esperava '->' e a função da página de erro depois de 'erro'.")?;
+                let destino = self.parse_referencia(
+                    "Esperava a função da página de erro (`modulo.funcao` ou `funcao`) depois de '->'.",
+                )?;
+                itens.push(ast::ItemDeRota::Erro { loc, destino });
+            } else if palavra == "usuario" && matches!(self.peek2().kind, TokenKind::Minus) {
+                self.advance();
+                self.parse_seta("Esperava '->' e a função do usuário depois de 'usuario'.")?;
+                let destino = self.parse_referencia(
+                    "Esperava a função do usuário (`modulo.funcao` ou `funcao`) depois de '->'.",
+                )?;
+                itens.push(ast::ItemDeRota::Usuario { loc, destino });
+            } else if palavra == "admin" {
+                self.advance();
+                let caminho = self.parse_caminho_de_rota(false)?;
+                self.parse_seta("Esperava '->' e a função que diz quem é administrador depois do caminho do 'admin'.")?;
+                let destino = self.parse_referencia(
+                    "Esperava a função que diz quem é administrador (`modulo.funcao`) depois de '->'.",
+                )?;
+                itens.push(ast::ItemDeRota::Admin { loc, caminho, destino });
+            } else {
+                return Err(self.erro(&format!(
+                    "Esperava uma rota dentro de '{dono}': get, post, put, patch, delete, \
+                     grupo, recurso, erro, usuario ou admin."
+                )));
+            }
+            self.eat(&TokenKind::Semicolon);
+        }
+        Ok(itens)
+    }
+
+    /// `"caminho" -> destino [como tela] [permite escrita]`, depois do
+    /// método.
+    fn parse_rota(&mut self, loc: Loc, metodo: ast::Metodo) -> Result<ast::ItemDeRota, ParseError> {
+        let caminho = self.parse_caminho_de_rota(false)?;
+        self.parse_seta(&format!("Esperava '->' e o controlador depois do caminho da rota `{} {caminho:?}`.", metodo.palavra()))?;
+        let destino = self.parse_referencia(
+            "Esperava o controlador da rota (`modulo.funcao` ou `funcao`) depois de '->'.",
+        )?;
+        let como_tela = if self.check_name("como") {
+            self.advance();
+            if !self.check_name("tela") {
+                return Err(self.erro("Esperava 'tela' depois de 'como' (`como tela`)."));
+            }
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let permite_escrita = if self.check_name("permite") {
+            self.advance();
+            if !self.check_name("escrita") {
+                return Err(self.erro("Esperava 'escrita' depois de 'permite' (`permite escrita`)."));
+            }
+            self.advance();
+            true
+        } else {
+            false
+        };
+        Ok(ast::ItemDeRota::Rota {
+            loc,
+            metodo,
+            caminho,
+            destino,
+            como_tela,
+            permite_escrita,
+        })
+    }
+
+    /// `recurso "/caminho" -> modulo [apenas a, b | exceto a, b]`, depois
+    /// de `recurso`.
+    fn parse_recurso(&mut self, loc: Loc) -> Result<ast::ItemDeRota, ParseError> {
+        let caminho = self.parse_caminho_de_rota(false)?;
+        self.parse_seta("Esperava '->' e o módulo do recurso depois do caminho.")?;
+        let (modulo, modulo_loc) = self.expect_name("Esperava o nome do módulo do recurso depois de '->'.")?;
+        if self.check(&TokenKind::Dot) {
+            return Err(self.erro(
+                "Um 'recurso' aponta para um módulo, não para uma função: as ações \
+                 (lista, mostra, cria...) são as funções dele.",
+            ));
+        }
+        let filtro = if self.check_name("apenas") || self.check_name("exceto") {
+            let apenas = self.check_name("apenas");
+            self.advance();
+            let mut acoes = Vec::new();
+            loop {
+                let (acao, acao_loc) = self.expect_name(if apenas {
+                    "Esperava o nome de uma ação depois de 'apenas'."
+                } else {
+                    "Esperava o nome de uma ação depois de 'exceto'."
+                })?;
+                acoes.push((acao, acao_loc));
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            Some(if apenas {
+                ast::FiltroDeAcoes::Apenas(acoes)
+            } else {
+                ast::FiltroDeAcoes::Exceto(acoes)
+            })
+        } else {
+            None
+        };
+        Ok(ast::ItemDeRota::Recurso {
+            loc,
+            caminho,
+            modulo,
+            modulo_loc,
+            filtro,
+        })
+    }
+
+    /// `->`: o lexer o entrega como `-` e `>` colados (não é operador da
+    /// linguagem, então não ganhou token próprio).
+    fn parse_seta(&mut self, mensagem: &str) -> Result<(), ParseError> {
+        let menos = self.peek().loc;
+        let colado = self.check(&TokenKind::Minus)
+            && matches!(self.peek2().kind, TokenKind::Gt)
+            && self.peek2().loc.line == menos.line
+            && self.peek2().loc.col == menos.col + 1;
+        if !colado {
+            return Err(self.erro(mensagem));
+        }
+        self.advance();
+        self.advance();
+        Ok(())
+    }
+
+    /// Um caminho de rota (ou o prefixo de `rotas`/`grupo`), conferido na
+    /// sintaxe: começa com `/`, sem `//`, sem `/` no fim (salvo a raiz de
+    /// uma rota), sem query nem fragmento, e com cada `{parametro}`
+    /// ocupando um segmento inteiro e com nome de variável.
+    fn parse_caminho_de_rota(&mut self, prefixo: bool) -> Result<String, ParseError> {
+        let loc = self.loc();
+        let TokenKind::String(texto) = self.peek().kind.clone() else {
+            return Err(self.erro(if prefixo {
+                "Esperava o prefixo entre aspas, como \"/admin\"."
+            } else {
+                "Esperava o caminho da rota entre aspas, como \"/tarefas/{id}\"."
+            }));
+        };
+        if let Err(motivo) = confere_caminho(&texto, prefixo) {
+            return Err(ParseError {
+                message: format!("O caminho {texto:?} não é válido: {motivo}"),
+                loc,
+            });
+        }
+        self.advance();
+        Ok(texto)
     }
 
     /// `foreign function abs(n: integer): integer` (T73) — declaração de
@@ -269,8 +781,10 @@ impl<'a> Parser<'a> {
         let (name, _) = self.expect_name("Esperava um nome de record após 'record'.")?;
 
         let mut fields = Vec::new();
+        let mut regras = Vec::new();
         while !self.check(&TokenKind::End) && !self.check(&TokenKind::Eof) {
             fields.push(self.parse_decl()?);
+            regras.push(self.parse_regras()?);
             self.eat(&TokenKind::Semicolon);
         }
         self.expect(&TokenKind::End, "Esperava 'end' para fechar o 'record'.")?;
@@ -282,7 +796,253 @@ impl<'a> Parser<'a> {
             });
         }
 
-        Ok(TopLevel::TopLevelRecord { loc, name, fields })
+        Ok(TopLevel::TopLevelRecord {
+            loc,
+            name,
+            fields,
+            regras,
+        })
+    }
+
+    /// As regras de validação depois do tipo de um campo (T118), separadas
+    /// por vírgula. Os nomes das regras **não** são palavras reservadas: só
+    /// valem aqui, e só quando não vêm seguidos de `:` — `tamanho: integer`
+    /// é o próximo campo, não uma regra.
+    fn parse_regras(&mut self) -> Result<Vec<ast::Regra>, ParseError> {
+        Ok(self.parse_regras_e_modificadores(false)?.0)
+    }
+
+    /// As regras e, num campo de `modelo` (T148), os modificadores de banco
+    /// (`unico`, `indice`, `privado`, `automatico`, `casas N`), na mesma
+    /// lista separada por vírgula. Fora de um modelo, um modificador é erro
+    /// com o motivo, e não "esperava ':'" no campo seguinte.
+    fn parse_regras_e_modificadores(
+        &mut self,
+        aceita_modificadores: bool,
+    ) -> Result<(Vec<ast::Regra>, Vec<ast::Modificador>), ParseError> {
+        const NOMES: [&str; 8] =
+            ["tamanho", "minimo", "maximo", "formato", "um_de", "padrao", "tamanho_maximo", "tipos"];
+        const MODIFICADORES: [&str; 5] = ["unico", "indice", "privado", "automatico", "casas"];
+        let mut regras = Vec::new();
+        let mut modificadores = Vec::new();
+        loop {
+            let nome_aqui = match &self.peek().kind {
+                TokenKind::Name(n) if !matches!(self.peek2().kind, TokenKind::Colon) => Some(n.clone()),
+                _ => None,
+            };
+            let e_regra = nome_aqui.as_deref().is_some_and(|n| NOMES.contains(&n));
+            let e_modificador = nome_aqui.as_deref().is_some_and(|n| MODIFICADORES.contains(&n));
+            if e_modificador {
+                let (nome, loc) = self.expect_name("Esperava o nome de um modificador.")?;
+                if !aceita_modificadores {
+                    return Err(ParseError {
+                        message: format!(
+                            "'{nome}' é um modificador de banco e só vale num campo de `modelo`."
+                        ),
+                        loc,
+                    });
+                }
+                modificadores.push(match nome.as_str() {
+                    "unico" => ast::Modificador::Unico(loc),
+                    "indice" => ast::Modificador::Indice(loc),
+                    "privado" => ast::Modificador::Privado(loc),
+                    "automatico" => ast::Modificador::Automatico(loc),
+                    _ => ast::Modificador::Casas {
+                        loc,
+                        casas: self.parse_inteiro_de_regra("casas")?,
+                    },
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    return Ok((regras, modificadores));
+                }
+                continue;
+            }
+            if !e_regra {
+                if !regras.is_empty() || !modificadores.is_empty() {
+                    // Depois de uma vírgula tem de vir outra regra.
+                    let mensagem = if aceita_modificadores {
+                        "Esperava uma regra de validação ou um modificador depois da vírgula \
+                         (tamanho, minimo, maximo, formato, um_de, padrao, tamanho_maximo, \
+                         tipos, unico, indice, privado, automatico ou casas)."
+                    } else {
+                        "Esperava uma regra de validação depois da vírgula \
+                         (tamanho, minimo, maximo, formato, um_de, padrao, tamanho_maximo ou \
+                         tipos)."
+                    };
+                    return Err(self.erro(mensagem));
+                }
+                return Ok((regras, modificadores));
+            }
+            let (nome, loc) = self.expect_name("Esperava o nome de uma regra.")?;
+            let regra = match nome.as_str() {
+                "tamanho" => {
+                    let min = self.parse_inteiro_de_regra("tamanho")?;
+                    let max = if self.eat(&TokenKind::Concat) {
+                        self.parse_inteiro_de_regra("tamanho")?
+                    } else {
+                        min
+                    };
+                    ast::Regra::Tamanho { loc, min, max }
+                }
+                "minimo" => ast::Regra::Minimo {
+                    loc,
+                    valor: self.parse_literal_de_regra("minimo")?,
+                },
+                "maximo" => ast::Regra::Maximo {
+                    loc,
+                    valor: self.parse_literal_de_regra("maximo")?,
+                },
+                "padrao" => ast::Regra::Padrao {
+                    loc,
+                    valor: self.parse_literal_de_regra("padrao")?,
+                },
+                "formato" => {
+                    let formato = match self.peek().kind.clone() {
+                        TokenKind::String(s) => {
+                            self.advance();
+                            ast::Formato::Regex(s)
+                        }
+                        TokenKind::Name(n) if n == "email" => {
+                            self.advance();
+                            ast::Formato::Email
+                        }
+                        TokenKind::Name(n) if n == "url" => {
+                            self.advance();
+                            ast::Formato::Url
+                        }
+                        _ => {
+                            return Err(self.erro(
+                                "Esperava 'email', 'url' ou uma expressão regular entre aspas \
+                                 depois de 'formato'.",
+                            ));
+                        }
+                    };
+                    ast::Regra::Formato { loc, formato }
+                }
+                // T175: as regras de um `web.Arquivo`.
+                "tamanho_maximo" => ast::Regra::TamanhoMaximo {
+                    loc,
+                    escrito: self.parse_texto_de_regra(
+                        "Esperava o tamanho entre aspas depois de 'tamanho_maximo', como \"5 MB\".",
+                    )?,
+                },
+                "tipos" => {
+                    const ESPERAVA: &str =
+                        "Esperava um tipo entre aspas depois de 'tipos', como \"image/png\".";
+                    let mut tipos = vec![self.parse_texto_de_regra(ESPERAVA)?];
+                    // A vírgula seguida de texto continua a lista; seguida de
+                    // um nome, começa a próxima regra.
+                    while self.check(&TokenKind::Comma) && matches!(self.peek2().kind, TokenKind::String(_)) {
+                        self.advance();
+                        tipos.push(self.parse_texto_de_regra(ESPERAVA)?);
+                    }
+                    ast::Regra::Tipos { loc, tipos }
+                }
+                _ => {
+                    // "um_de"
+                    self.expect(&TokenKind::LParen, "Esperava '(' depois de 'um_de'.")?;
+                    let mut valores = vec![self.parse_literal_de_regra("um_de")?];
+                    while self.eat(&TokenKind::Comma) {
+                        valores.push(self.parse_literal_de_regra("um_de")?);
+                    }
+                    self.expect(&TokenKind::RParen, "Esperava ')' para fechar 'um_de'.")?;
+                    ast::Regra::UmDe { loc, valores }
+                }
+            };
+            regras.push(regra);
+            if !self.eat(&TokenKind::Comma) {
+                return Ok((regras, modificadores));
+            }
+        }
+    }
+
+    /// Um texto entre aspas numa regra (T175), ou o erro `esperava`.
+    fn parse_texto_de_regra(&mut self, esperava: &str) -> Result<String, ParseError> {
+        let TokenKind::String(texto) = self.peek().kind.clone() else {
+            return Err(self.erro(esperava));
+        };
+        self.advance();
+        Ok(texto)
+    }
+
+    // ---- modelo (Titan Web, T148) ----------------------------------------
+
+    /// `modelo Nome`, um `tabela "nome"` opcional e os campos até o `end`:
+    /// `nome: Tipo [por campo] [regras e modificadores]`.
+    fn parse_modelo(&mut self, loc: Loc) -> Result<ast::Modelo, ParseError> {
+        let (nome, _) = self.expect_name("Esperava o nome do modelo após 'modelo'.")?;
+        let mut modelo = ast::Modelo {
+            loc,
+            nome,
+            tabela: None,
+            campos: Vec::new(),
+        };
+        while !self.check(&TokenKind::End) && !self.check(&TokenKind::Eof) {
+            if self.check_name("tabela") && matches!(self.peek2().kind, TokenKind::String(_)) {
+                let tabela_loc = self.loc();
+                self.advance();
+                let TokenKind::String(tabela) = self.peek().kind.clone() else {
+                    unreachable!("conferido no `if`");
+                };
+                self.advance();
+                if modelo.tabela.is_some() {
+                    return Err(ParseError {
+                        message: format!("o modelo '{}' já tem `tabela`.", modelo.nome),
+                        loc: tabela_loc,
+                    });
+                }
+                modelo.tabela = Some((tabela, tabela_loc));
+                continue;
+            }
+            let decl = self.parse_decl()?;
+            let por = if self.check_name("por") && !matches!(self.peek2().kind, TokenKind::Colon) {
+                self.advance();
+                Some(self.expect_name("Esperava o nome do campo depois de 'por'.")?)
+            } else {
+                None
+            };
+            let (regras, modificadores) = self.parse_regras_e_modificadores(true)?;
+            modelo.campos.push(ast::CampoDeModelo {
+                decl,
+                regras,
+                modificadores,
+                por,
+            });
+            self.eat(&TokenKind::Semicolon);
+        }
+        self.expect(&TokenKind::End, "Esperava 'end' para fechar o 'modelo'.")?;
+        Ok(modelo)
+    }
+
+    fn parse_inteiro_de_regra(&mut self, regra: &str) -> Result<i64, ParseError> {
+        match self.parse_literal_de_regra(regra)? {
+            ast::Literal::Integer(n) => Ok(n),
+            _ => Err(ParseError {
+                message: format!("'{regra}' espera números inteiros (ex.: '{regra} 1..120')."),
+                loc: self.tokens[self.pos.saturating_sub(1)].loc,
+            }),
+        }
+    }
+
+    /// Um literal de regra: número (com `-` opcional), string, `true`,
+    /// `false` ou `nil`.
+    fn parse_literal_de_regra(&mut self, regra: &str) -> Result<ast::Literal, ParseError> {
+        let negativo = self.eat(&TokenKind::Minus);
+        let literal = match self.peek().kind.clone() {
+            TokenKind::Integer(n) => ast::Literal::Integer(if negativo { -n } else { n }),
+            TokenKind::Float(f, _) => ast::Literal::Float(if negativo { -f } else { f }),
+            TokenKind::String(s) if !negativo => ast::Literal::String(s),
+            TokenKind::True if !negativo => ast::Literal::Boolean(true),
+            TokenKind::False if !negativo => ast::Literal::Boolean(false),
+            TokenKind::Nil if !negativo => ast::Literal::Nil,
+            _ => {
+                return Err(self.erro(&format!(
+                    "Esperava um valor literal (número, string, true, false ou nil) em '{regra}'."
+                )));
+            }
+        };
+        self.advance();
+        Ok(literal)
     }
 
     /// `enum Nome Variante Variante(T, ...) ... end` (T75), no molde de
@@ -350,6 +1110,68 @@ impl<'a> Parser<'a> {
 
     fn parse_toplevel_func(&mut self, _loc: Loc, islocal: bool) -> Result<TopLevel, ParseError> {
         let (name, loc) = self.expect_name("Esperava um nome de função após 'function'.")?;
+
+        // `function Produto:total()` (método) e `function Produto.novo()`
+        // (função associada), T115 — os nós `TopLevelMethod`/
+        // `TopLevelStatic` já existiam na AST, herdados do original, mas
+        // nada os produzia. O separador decide: `:` dá um `self` implícito,
+        // `.` não.
+        let separador = if self.check(&TokenKind::Colon) {
+            Some(true)
+        } else if self.check(&TokenKind::Dot) {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(metodo) = separador {
+            self.advance();
+            if islocal {
+                return Err(ParseError {
+                    message: format!(
+                        "um método de record não pode ser `local`: tire o `local` de \
+                         'function {name}{}...'.",
+                        if metodo { ":" } else { "." }
+                    ),
+                    loc,
+                });
+            }
+            let (membro, membro_loc) =
+                self.expect_name(&format!("Esperava o nome do método após '{name}'."))?;
+            self.expect(
+                &TokenKind::LParen,
+                "Esperava '(' para a lista de parâmetros.",
+            )?;
+            let params = self.parse_param_list()?;
+            self.expect(
+                &TokenKind::RParen,
+                "Esperava ')' para fechar a lista de parâmetros.",
+            )?;
+            let rettypes = self.parse_rettypes_opt()?;
+            let block = self.parse_block()?;
+            self.expect(
+                &TokenKind::End,
+                "Esperava 'end' para fechar o corpo do método.",
+            )?;
+            return Ok(if metodo {
+                TopLevel::TopLevelMethod {
+                    loc: membro_loc,
+                    class: name,
+                    name: membro,
+                    params,
+                    rettypes,
+                    block,
+                }
+            } else {
+                TopLevel::TopLevelStatic {
+                    loc: membro_loc,
+                    class: name,
+                    name: membro,
+                    params,
+                    rettypes,
+                    block,
+                }
+            });
+        }
 
         self.expect(
             &TokenKind::LParen,
@@ -1331,11 +2153,11 @@ impl<'a> Parser<'a> {
                 };
                 Ok(Exp::ExpInteger { loc, value })
             }
-            TokenKind::Float(_) => {
-                let TokenKind::Float(value) = self.advance().kind else {
+            TokenKind::Float(..) => {
+                let TokenKind::Float(value, texto) = self.advance().kind else {
                     unreachable!()
                 };
-                Ok(Exp::ExpFloat { loc, value })
+                Ok(Exp::ExpFloat { loc, value, texto })
             }
             TokenKind::String(_) => {
                 let TokenKind::String(value) = self.advance().kind else {
@@ -1537,6 +2359,62 @@ pub fn parse(tokens: &[Token]) -> Result<Program, ParseError> {
     let mut parser = Parser::new(tokens);
     let program = parser.parse_program()?;
     Ok(program)
+}
+
+/// Uma expressão sozinha, até o fim dos tokens (T136): o `{...}` de um
+/// template. Sobrar token depois da expressão é erro.
+pub fn parse_expressao(tokens: &[Token]) -> Result<Exp, ParseError> {
+    let mut parser = Parser::new(tokens);
+    let exp = parser.parse_exp()?;
+    if !parser.check(&TokenKind::Eof) {
+        return Err(parser.erro("Esperava o fim da expressão (o '}' do template) aqui."));
+    }
+    Ok(exp)
+}
+
+/// O desaçúcar de componente aplicado a uma expressão de template (T136):
+/// prop e estado viram `self.x`, função do componente vira `self:f(...)`.
+pub fn reescreve_no_componente(c: &ast::Componente, exp: Exp) -> Result<Exp, ParseError> {
+    componente::reescreve(c, exp)
+}
+
+/// Confere que um nome ligado pelo template (`{#para x em xs}`) não esconde
+/// um membro do componente.
+pub fn confere_nome_no_componente(c: &ast::Componente, decl: &Decl) -> Result<(), ParseError> {
+    componente::confere_nome(c, decl)
+}
+
+/// O intervalo de `a_cada`, em segundos: `30s`, `15min`, `1h`, `7d`.
+fn intervalo(texto: &str) -> Result<i64, String> {
+    let corte = texto.find(|c: char| !c.is_ascii_digit()).unwrap_or(texto.len());
+    let (numero, unidade) = texto.split_at(corte);
+    let segundos = match unidade {
+        "s" => 1,
+        "min" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => 0,
+    };
+    numero
+        .parse::<i64>()
+        .ok()
+        .and_then(|n| n.checked_mul(segundos))
+        .filter(|s| (1..=366 * 86_400).contains(s))
+        .ok_or_else(|| {
+            format!(
+                "o intervalo de `a_cada` é um número com a unidade (s, min, h ou d), até 366d: `a_cada \"15min\"`; \
+                 veio '{texto}'."
+            )
+        })
+}
+
+/// A hora de `todo_dia`: `03:00`.
+fn hora_do_dia(texto: &str) -> Result<(u8, u8), String> {
+    let partes = texto.split_once(':').filter(|(h, m)| h.len() == 2 && m.len() == 2);
+    let numero = |s: &str, teto: u8| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok())?.filter(|n| *n < teto);
+    partes
+        .and_then(|(h, m)| Some((numero(h, 24)?, numero(m, 60)?)))
+        .ok_or_else(|| format!("a hora de `todo_dia` é `hh:mm`, de 00:00 a 23:59; veio '{texto}'."))
 }
 
 #[cfg(test)]
@@ -2612,6 +3490,280 @@ end"#,
     fn erro_de_toplevel_menciona_import() {
         let err = parse_source("42").unwrap_err();
         assert!(err.message.contains("import"), "obteve: {}", err.message);
+    }
+
+    // ---- T128: `rotas` ---------------------------------------------------
+
+    const ROTAS: &str = r#"
+rotas api "/api" com auth.token, registra
+    get "/tarefas" -> tarefas.lista
+    get "/tarefas/{id}" -> tarefas.mostra
+    post "/tarefas" -> tarefas.cria;
+    grupo "/admin" com auth.admin
+        delete "/tarefas/{id}" -> admin.apaga
+        grupo "/relatorios"
+            get "/" -> relatorios.indice
+        end
+    end
+    recurso "/projetos" -> projetos exceto edita, novo
+    recurso "/etiquetas" -> etiquetas apenas lista
+end
+
+rotas web
+    get "/" -> inicio como tela
+    patch "/perfil" -> salva_perfil
+    get "/sair" -> sai permite escrita
+    get "/tela" -> grava como tela permite escrita
+end
+"#;
+
+    fn rotas_de(program: &Program, i: usize) -> &ast::Rotas {
+        match &program[i] {
+            TopLevel::TopLevelRotas(r) => r,
+            outro => panic!("esperava TopLevelRotas, obteve {outro:?}"),
+        }
+    }
+
+    #[test]
+    fn t128_rotas_completas() {
+        let program = parse_source(ROTAS).unwrap_or_else(|e| panic!("esperava sucesso: {e}"));
+        assert_eq!(program.len(), 2);
+        let api = rotas_de(&program, 0);
+        assert_eq!(api.tipo, ast::TipoDeRotas::Api);
+        assert_eq!(api.prefixo, "/api");
+        let nomes: Vec<String> = api.middlewares.iter().map(|m| m.to_string()).collect();
+        assert_eq!(nomes, ["auth.token", "registra"]);
+        assert_eq!(api.itens.len(), 6);
+        let ast::ItemDeRota::Rota {
+            metodo,
+            caminho,
+            destino,
+            como_tela,
+            loc,
+            permite_escrita: false,
+        } = &api.itens[1]
+        else {
+            panic!("esperava rota, obteve {:?}", api.itens[1]);
+        };
+        assert_eq!((*metodo, caminho.as_str(), como_tela), (ast::Metodo::Get, "/tarefas/{id}", &false));
+        assert_eq!(destino.to_string(), "tarefas.mostra");
+        assert_eq!((loc.line, loc.col), (4, 5));
+        let ast::ItemDeRota::Grupo {
+            prefixo,
+            middlewares,
+            itens,
+            ..
+        } = &api.itens[3]
+        else {
+            panic!("esperava grupo, obteve {:?}", api.itens[3]);
+        };
+        assert_eq!(prefixo, "/admin");
+        assert_eq!(middlewares[0].to_string(), "auth.admin");
+        assert!(matches!(&itens[1], ast::ItemDeRota::Grupo { itens, .. }
+            if matches!(&itens[0], ast::ItemDeRota::Rota { caminho, .. } if caminho == "/")));
+        let ast::ItemDeRota::Recurso {
+            caminho,
+            modulo,
+            filtro: Some(ast::FiltroDeAcoes::Exceto(acoes)),
+            ..
+        } = &api.itens[4]
+        else {
+            panic!("esperava recurso com exceto, obteve {:?}", api.itens[4]);
+        };
+        assert_eq!((caminho.as_str(), modulo.as_str()), ("/projetos", "projetos"));
+        let acoes: Vec<&str> = acoes.iter().map(|(a, _)| a.as_str()).collect();
+        assert_eq!(acoes, ["edita", "novo"]);
+        assert!(matches!(&api.itens[5], ast::ItemDeRota::Recurso {
+            filtro: Some(ast::FiltroDeAcoes::Apenas(a)), .. } if a.len() == 1));
+
+        let web = rotas_de(&program, 1);
+        assert_eq!((web.tipo, web.prefixo.as_str()), (ast::TipoDeRotas::Web, ""));
+        assert!(web.middlewares.is_empty());
+        assert!(matches!(&web.itens[0], ast::ItemDeRota::Rota { como_tela: true, permite_escrita: false, .. }));
+        // T152: `permite escrita` depois do controlador (e do `como tela`).
+        assert!(matches!(&web.itens[2], ast::ItemDeRota::Rota { como_tela: false, permite_escrita: true, .. }));
+        assert!(matches!(&web.itens[3], ast::ItemDeRota::Rota { como_tela: true, permite_escrita: true, .. }));
+        assert!(matches!(&web.itens[1], ast::ItemDeRota::Rota { metodo: ast::Metodo::Patch,
+            destino: ast::Referencia { modulo: None, .. }, .. }));
+    }
+
+    #[test]
+    fn t135_componente_vira_records_construtor_e_metodos() {
+        let fonte = "componente Contador\n    prop rotulo: string  tamanho 1..20\n    estado n: integer = #rotulo\n    function soma(k: integer)\n        n = n + k + passo()\n    end\n    function passo(): integer\n        return #rotulo\n    end\n    visao \"contador.html\"\n    estilo \"contador.css\"\nend\n";
+        let program = parse_source(fonte).unwrap_or_else(|e| panic!("esperava sucesso: {e}"));
+        let resumo: Vec<String> = program
+            .iter()
+            .map(|t| match t {
+                TopLevel::TopLevelRecord { name, fields, regras, .. } => {
+                    let campos: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+                    let n_regras: usize = regras.iter().map(Vec::len).sum();
+                    format!("record {name} {campos:?} {n_regras}")
+                }
+                TopLevel::TopLevelStatic { class, name, .. } => format!("static {class}.{name}"),
+                TopLevel::TopLevelMethod { class, name, .. } => format!("method {class}:{name}"),
+                TopLevel::TopLevelComponente(c) => format!(
+                    "componente {} {} {:?} {:?} {:?}",
+                    c.nome,
+                    c.instancia,
+                    c.funcoes,
+                    c.visao.as_ref().map(|v| v.caminho.as_str()),
+                    c.estilo.as_ref().map(|v| v.caminho.as_str())
+                ),
+                outro => panic!("nó inesperado: {outro:?}"),
+            })
+            .collect();
+        assert_eq!(
+            resumo,
+            [
+                "record Contador [\"rotulo\"] 1",
+                "record ContadorInstancia [\"rotulo\", \"n\"] 0",
+                "static ContadorInstancia.novo",
+                "method ContadorInstancia:soma",
+                "method ContadorInstancia:passo",
+                "componente Contador ContadorInstancia [\"passo\", \"soma\"] Some(\"contador.html\") Some(\"contador.css\")",
+            ]
+        );
+        // `n` e `k` no corpo: o estado vira `self.n`, o parâmetro fica; a
+        // chamada `passo()` vira `self:passo()`.
+        let TopLevel::TopLevelMethod { block, .. } = &program[3] else { unreachable!() };
+        let texto = format!("{block:?}");
+        assert!(texto.contains("VarDot") && texto.contains("name: \"self\""), "{texto}");
+        assert!(texto.contains("ArgsMethod") && texto.contains("method: \"passo\""), "{texto}");
+        // O valor inicial lê a prop por `props.rotulo`.
+        let TopLevel::TopLevelStatic { block, .. } = &program[2] else { unreachable!() };
+        assert!(format!("{block:?}").contains("name: \"props\""));
+    }
+
+    #[test]
+    fn t135_erros_do_componente() {
+        let casos: &[(&str, &str, (usize, usize))] = &[
+            ("componente lista\nend\n", "começa com maiúscula", (1, 12)),
+            ("componente A\n    prop x\nend\n", "Esperava ':' e o tipo de 'x'", (3, 1)),
+            ("componente A\n    estado n: integer\nend\n", "Esperava '=' e o valor inicial do estado 'n'", (3, 1)),
+            ("componente A\n    prop x: integer\n", "Esperava 'end' para fechar o 'componente'", (3, 1)),
+            ("componente A\n    olha\nend\n", "Esperava `prop`, `estado`, `function`, `visao`, `estilo` ou 'end'", (2, 5)),
+            ("componente A\n    visao \"a.html\"\n    visao \"b.html\"\nend\n", "já tem um `visao`", (3, 5)),
+            ("componente A\n    prop x: integer\n    estado x: integer = 1\nend\n", "'x' já é a prop do componente 'A'", (3, 12)),
+            ("componente A\n    prop x: integer\n    function x()\n    end\nend\n", "'x' já é a prop", (3, 14)),
+            ("componente A\n    prop x: integer\n    function f()\n        x = 2\n    end\nend\n", "a prop 'x' é só de leitura", (4, 9)),
+            ("componente A\n    prop xs: {integer}\n    function f()\n        xs[1] = 2\n    end\nend\n", "a prop 'xs' é só de leitura", (4, 9)),
+            ("componente A\n    estado n: integer = 0\n    function f()\n        local n = 1\n    end\nend\n", "'n' esconderia o estado 'n' do componente 'A'", (4, 15)),
+            ("componente A\n    estado n: integer = 0\n    function f(n: integer)\n    end\nend\n", "'n' esconderia o estado 'n'", (3, 16)),
+            ("componente A\n    prop p: integer\n    function f()\n        for p = 1, 2 do\n        end\n    end\nend\n", "'p' esconderia a prop 'p'", (4, 13)),
+            ("componente A\n    estado a: integer = 0\n    estado b: integer = a\nend\n", "só lê as props, e 'a' é outro estado", (3, 25)),
+            ("componente A\n    estado a: integer = f()\n    function f(): integer\n        return 1\n    end\nend\n", "não chama funções do componente ('f')", (2, 25)),
+            ("componente A\n    prop self: integer\nend\n", "'self' é o nome da instância", (2, 10)),
+        ];
+        for (fonte, esperado, (linha, coluna)) in casos {
+            let erro = parse_source(fonte).expect_err(fonte);
+            assert!(erro.message.contains(esperado), "{fonte}: {}", erro.message);
+            assert_eq!((erro.loc.line, erro.loc.col), (*linha, *coluna), "{fonte}: {}", erro.message);
+        }
+        // `componente` segue um nome comum fora do topo.
+        parse_source("function f(componente: integer): integer\n    local prop = componente\n    return prop\nend\n")
+            .unwrap_or_else(|e| panic!("esperava sucesso: {e}"));
+    }
+
+    #[test]
+    fn t166_erro_nas_rotas() {
+        let fonte = "rotas web com auth\n  erro -> paginas.erro\n  get \"/\" -> f\nend\n";
+        let program = parse_source(fonte).unwrap_or_else(|e| panic!("esperava sucesso: {e}"));
+        let r = rotas_de(&program, 0);
+        assert_eq!(r.middlewares.len(), 1);
+        let ast::ItemDeRota::Erro { destino, loc } = &r.itens[0] else {
+            panic!("{:?}", r.itens[0]);
+        };
+        assert_eq!((destino.to_string(), loc.line, loc.col), ("paginas.erro".to_string(), 2, 3));
+        // Fora de `rotas`, `erro` é um nome comum.
+        parse_source("function erro(erro: string): string\n    return erro\nend\n")
+            .unwrap_or_else(|e| panic!("esperava sucesso: {e}"));
+    }
+
+    #[test]
+    fn t172_usuario_nas_rotas() {
+        let fonte = "rotas web com auth\n  usuario -> contas.atual\n  get \"/\" -> f\nend\n";
+        let program = parse_source(fonte).unwrap_or_else(|e| panic!("esperava sucesso: {e}"));
+        let r = rotas_de(&program, 0);
+        // `usuario` depois de `com auth` não é um segundo middleware.
+        assert_eq!(r.middlewares.len(), 1);
+        let ast::ItemDeRota::Usuario { destino, loc } = &r.itens[0] else {
+            panic!("{:?}", r.itens[0]);
+        };
+        assert_eq!((destino.to_string(), loc.line, loc.col), ("contas.atual".to_string(), 2, 3));
+        // Fora de `rotas`, `usuario` é um nome comum.
+        parse_source("function usuario(usuario: string): string\n    return usuario\nend\n")
+            .unwrap_or_else(|e| panic!("esperava sucesso: {e}"));
+        let erro = parse_source("rotas web\n  usuario -> \nend\n").expect_err("sem a função");
+        assert!(erro.message.contains("Esperava a função do usuário"), "{}", erro.message);
+    }
+
+    #[test]
+    fn t128_palavras_de_rotas_nao_sao_reservadas() {
+        // `get`, `grupo`, `com`, `tela`, `web`... seguem nomes comuns fora
+        // de `rotas`, inclusive `rotas` como nome de função e de variável.
+        let fonte = "function rotas(get: integer, com: integer): integer\n\
+                     local grupo = get + com\n    local web = grupo\n    return web\nend\n";
+        parse_source(fonte).unwrap_or_else(|e| panic!("esperava sucesso: {e}"));
+    }
+
+    #[test]
+    fn t128_erros_de_sintaxe_das_rotas() {
+        let casos: &[(&str, &str, (usize, usize))] = &[
+            ("rotas\n", "Esperava 'web' ou 'api' depois de 'rotas'", (2, 1)),
+            ("rotas web\nend\n", "precisa de pelo menos uma rota", (1, 1)),
+            ("rotas web\n  get \"/a\" -> f\n", "Esperava 'end' para fechar o 'rotas'", (3, 1)),
+            ("rotas web\n  get \"/a\" f\nend", "Esperava '->' e o controlador depois do caminho da rota `get \"/a\"`", (2, 12)),
+            ("rotas web\n  get \"/a\" - > f\nend", "Esperava '->'", (2, 12)),
+            ("rotas web\n  get \"/a\" -> \"f\"\nend", "Esperava o controlador da rota", (2, 15)),
+            ("rotas web\n  get \"/a\" -> f como pagina\nend", "Esperava 'tela' depois de 'como'", (2, 22)),
+            ("rotas web\n  get \"/a\" -> f permite tudo\nend", "Esperava 'escrita' depois de 'permite'", (2, 25)),
+            ("rotas web\n  local x = 1\nend", "Esperava uma rota dentro de 'rotas': get, post, put, patch, delete, grupo, recurso, erro, usuario ou admin.", (2, 3)),
+            ("rotas web\n  grupo \"/g\"\n    head \"/a\" -> f\n  end\nend", "Esperava uma rota dentro de 'grupo'", (3, 5)),
+            ("rotas web\n  grupo \"/g\"\n  end\nend", "Um 'grupo' precisa de pelo menos uma rota.", (2, 3)),
+            ("rotas web\n  get /a -> f\nend", "Esperava o caminho da rota entre aspas", (2, 7)),
+            ("rotas web\n  recurso \"/p\" -> p.lista\nend", "aponta para um módulo, não para uma função", (2, 20)),
+            ("rotas web\n  recurso \"/p\" -> p apenas\nend", "Esperava o nome de uma ação depois de 'apenas'.", (3, 1)),
+            ("rotas web com\n  get \"/\" -> f\nend", "Esperava o nome de um middleware depois de 'com'.", (2, 3)),
+            ("rotas web com a.\"x\"\n  get \"/\" -> f\nend", "Esperava o nome de uma função depois de 'a.'.", (1, 17)),
+            ("rotas web\n  erro f\nend", "Esperava '->' e a função da página de erro depois de 'erro'.", (2, 8)),
+            ("rotas web\n  erro -> 3\nend", "Esperava a função da página de erro", (2, 11)),
+            ("rotas web com\n  erro -> f\nend", "Esperava o nome de um middleware depois de 'com'.", (2, 3)),
+        ];
+        for (fonte, esperado, (linha, coluna)) in casos {
+            let err = parse_source(fonte).expect_err(fonte);
+            assert!(err.message.contains(esperado), "{fonte:?}: {}", err.message);
+            assert_eq!((err.loc.line, err.loc.col), (*linha, *coluna), "{fonte:?}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn t128_caminhos_conferidos_na_sintaxe() {
+        for ok in ["/", "/a", "/tarefas/{id}", "/a/{x_1}/b", "/ação"] {
+            confere_caminho(ok, false).unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        let erros = [
+            ("a", false, "começa com '/'"),
+            ("/a/", false, "não termina com '/'"),
+            ("/a//b", false, "segmento vazio"),
+            ("/a?x=1", false, "'?' não cabe"),
+            ("/a b", false, "' ' não cabe"),
+            ("/a/{id", false, "segmento inteiro"),
+            ("/a/x{id}", false, "segmento inteiro"),
+            ("/a/{}", false, "nome de um parâmetro"),
+            ("/a/{Id}", false, "nome de um parâmetro"),
+            ("/a/{1d}", false, "nome de um parâmetro"),
+            ("/a/{*resto}", false, "'*' não cabe"),
+            ("/a/:id", false, "':' não cabe"),
+            ("/", true, "o prefixo '/' não muda nada"),
+            ("/a/{id}", true, "um prefixo não tem parâmetros"),
+        ];
+        for (caminho, prefixo, esperado) in erros {
+            let erro = confere_caminho(caminho, prefixo).expect_err(caminho);
+            assert!(erro.contains(esperado), "{caminho}: {erro}");
+        }
+        let err = parse_source("rotas web \"/a/\"\n  get \"/\" -> f\nend").unwrap_err();
+        assert_eq!(err.message, "O caminho \"/a/\" não é válido: um caminho não termina com '/'.");
+        assert_eq!((err.loc.line, err.loc.col), (1, 11));
     }
 
     // ---- T73: `foreign function` -----------------------------------------
@@ -3866,5 +5018,172 @@ end"#;
             matches!(stats.as_slice(), [Stat::StatMatch { .. }]),
             "o braço externo contém só o `match` interno: {stats:?}"
         );
+    }
+
+    // ---- T115: métodos de record -------------------------------------
+
+    #[test]
+    fn t115_function_com_dois_pontos_vira_toplevel_method() {
+        let program = parse_source(
+            "function Conta:depositar(v: integer)\n    self.saldo = self.saldo + v\nend",
+        )
+        .expect("método deveria parsear");
+        match program.as_slice() {
+            [TopLevel::TopLevelMethod {
+                class, name, params, ..
+            }] => {
+                assert_eq!(class, "Conta");
+                assert_eq!(name, "depositar");
+                assert_eq!(params.len(), 1, "o `self` é implícito, não entra em params");
+            }
+            outro => panic!("esperava TopLevelMethod, veio {outro:?}"),
+        }
+    }
+
+    #[test]
+    fn t115_function_com_ponto_vira_toplevel_static() {
+        let program = parse_source("function Conta.nova(t: string): Conta\n    return {saldo = 0}\nend")
+            .expect("função associada deveria parsear");
+        assert!(
+            matches!(
+                program.as_slice(),
+                [TopLevel::TopLevelStatic { class, name, .. }] if class == "Conta" && name == "nova"
+            ),
+            "veio {program:?}"
+        );
+    }
+
+    #[test]
+    fn t115_metodo_local_e_erro_claro() {
+        let erro = parse_source("local function Conta:f()\nend").unwrap_err();
+        assert!(erro.message.contains("não pode ser `local`"), "{}", erro.message);
+    }
+
+    // ---- T118: regras de validação -----------------------------------
+
+    #[test]
+    fn t118_regras_depois_do_tipo_do_campo() {
+        let program = parse_source(concat!(
+            "record P\n",
+            "    nome: string  tamanho 1..120, formato \"[a-z]+\"\n",
+            "    n: integer    minimo -5, maximo 10, padrao 0\n",
+            "    t: string     um_de(\"a\", \"b\")\n",
+            "    cpf: string   tamanho 11\n",
+            "    email: string? formato email\n",
+            "end",
+        ))
+        .expect("regras deveriam parsear");
+        let TopLevel::TopLevelRecord { regras, fields, .. } = &program[0] else {
+            panic!("esperava record");
+        };
+        assert_eq!(regras.len(), fields.len());
+        assert_eq!(
+            regras[0],
+            vec![
+                ast::Regra::Tamanho { loc: regras[0][0].loc(), min: 1, max: 120 },
+                ast::Regra::Formato {
+                    loc: regras[0][1].loc(),
+                    formato: ast::Formato::Regex("[a-z]+".to_string())
+                },
+            ]
+        );
+        assert!(matches!(
+            &regras[1][0],
+            ast::Regra::Minimo { valor: ast::Literal::Integer(-5), .. }
+        ));
+        assert_eq!(regras[1].len(), 3);
+        assert!(matches!(&regras[2][0], ast::Regra::UmDe { valores, .. } if valores.len() == 2));
+        assert!(matches!(&regras[3][0], ast::Regra::Tamanho { min: 11, max: 11, .. }));
+        assert!(matches!(
+            &regras[4][0],
+            ast::Regra::Formato { formato: ast::Formato::Email, .. }
+        ));
+    }
+
+    #[test]
+    fn t118_campo_com_nome_de_regra_continua_sendo_campo() {
+        let program = parse_source("record P\n    nome: string\n    tamanho: integer minimo 0\nend")
+            .expect("deveria parsear");
+        let TopLevel::TopLevelRecord { fields, regras, .. } = &program[0] else {
+            panic!("esperava record");
+        };
+        assert_eq!(fields[1].name, "tamanho");
+        assert!(regras[0].is_empty());
+        assert_eq!(regras[1].len(), 1);
+    }
+
+    #[test]
+    fn t175_regras_de_arquivo() {
+        let regras = |campo: &str| match &parse_source(&format!("record R\n    {campo}\n    b: integer\nend")).unwrap()[0] {
+            ast::TopLevel::TopLevelRecord { regras, .. } => regras[0].clone(),
+            outro => panic!("{outro:?}"),
+        };
+        // A vírgula seguida de texto continua a lista; de um nome, começa a
+        // próxima regra.
+        let r = regras("a: web.Arquivo tipos \"image/png\", \"image/jpeg\", tamanho_maximo \"5 MB\"");
+        assert!(matches!(&r[0], ast::Regra::Tipos { tipos, .. } if tipos[..] == ["image/png", "image/jpeg"]), "{r:?}");
+        assert!(matches!(&r[1], ast::Regra::TamanhoMaximo { escrito, .. } if escrito == "5 MB"), "{r:?}");
+        for (campo, mensagem) in [
+            ("a: web.Arquivo tamanho_maximo 5", "Esperava o tamanho entre aspas depois de 'tamanho_maximo', como \"5 MB\"."),
+            ("a: web.Arquivo tipos", "Esperava um tipo entre aspas depois de 'tipos', como \"image/png\"."),
+        ] {
+            let erro = parse_source(&format!("record R\n    {campo}\nend")).expect_err(campo);
+            assert_eq!(erro.message, mensagem);
+        }
+    }
+
+    #[test]
+    fn t118_erros_de_sintaxe_das_regras() {
+        let e = parse_source("record P\n    n: integer minimo 1,\nend").unwrap_err();
+        assert!(e.message.contains("Esperava uma regra de validação depois da vírgula"), "{}", e.message);
+        let e = parse_source("record P\n    s: string formato cpf\nend").unwrap_err();
+        assert!(e.message.contains("'email', 'url' ou uma expressão regular"), "{}", e.message);
+        let e = parse_source("record P\n    s: string tamanho 1.5\nend").unwrap_err();
+        assert!(e.message.contains("'tamanho' espera números inteiros"), "{}", e.message);
+    }
+
+    #[test]
+    fn t148_modelo_com_tabela_por_regras_e_modificadores() {
+        let program = parse_source(concat!(
+            "modelo Gasto\n",
+            "    tabela \"gastos\"\n",
+            "    valor: decimal     casas 2, minimo 0.01\n",
+            "    nota: string?      privado; dia: data indice\n",
+            "    categoria: Categoria  unico\n",
+            "    tabela: string     tamanho 1..10\n",
+            "    filhos: {Gasto}    por pai\n",
+            "    unico: boolean\n",
+            "end",
+        ))
+        .expect("modelo deveria parsear");
+        let TopLevel::TopLevelModelo(m) = &program[0] else {
+            panic!("esperava modelo: {:?}", program[0]);
+        };
+        assert_eq!(m.nome, "Gasto");
+        assert_eq!(m.tabela.as_ref().map(|(t, _)| t.as_str()), Some("gastos"));
+        let nomes: Vec<&str> = m.campos.iter().map(|c| c.decl.name.as_str()).collect();
+        assert_eq!(nomes, ["valor", "nota", "dia", "categoria", "tabela", "filhos", "unico"]);
+        assert!(matches!(&m.campos[0].modificadores[..], [ast::Modificador::Casas { casas: 2, .. }]));
+        assert!(matches!(&m.campos[0].regras[..], [ast::Regra::Minimo { .. }]));
+        assert!(matches!(&m.campos[1].modificadores[..], [ast::Modificador::Privado(_)]));
+        assert!(matches!(&m.campos[2].modificadores[..], [ast::Modificador::Indice(_)]));
+        assert!(matches!(&m.campos[3].modificadores[..], [ast::Modificador::Unico(_)]));
+        assert!(m.campos[4].modificadores.is_empty() && m.campos[4].regras.len() == 1);
+        assert_eq!(m.campos[5].por.as_ref().map(|(p, _)| p.as_str()), Some("pai"));
+        assert!(m.campos[6].modificadores.is_empty());
+    }
+
+    #[test]
+    fn t148_erros_de_sintaxe_do_modelo() {
+        let e = parse_source("record P\n    n: string  unico\nend").unwrap_err();
+        assert_eq!(e.message, "'unico' é um modificador de banco e só vale num campo de `modelo`.");
+        assert_eq!((e.loc.line, e.loc.col), (2, 16));
+        let e = parse_source("modelo P\n    tabela \"a\"\n    tabela \"b\"\n    n: integer\nend").unwrap_err();
+        assert_eq!(e.message, "o modelo 'P' já tem `tabela`.");
+        assert_eq!((e.loc.line, e.loc.col), (3, 5));
+        let e = parse_source("modelo P\n    n: integer\n").unwrap_err();
+        assert!(e.message.contains("Esperava 'end' para fechar o 'modelo'."), "{}", e.message);
+        let e = parse_source("modelo P\n    xs: {P} por\nend").unwrap_err();
+        assert!(e.message.contains("Esperava o nome do campo depois de 'por'."), "{}", e.message);
     }
 }
