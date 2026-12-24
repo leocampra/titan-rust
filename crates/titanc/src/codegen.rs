@@ -53,8 +53,16 @@ use crate::checker::{
     BinOp, Callee, CastKind, TypedExp, TypedExpKind, TypedForInKind, TypedLValue, TypedMultiValues,
     TypedMatchArm, TypedPattern, TypedProgram, TypedStat, TypedThen, TypedTopLevel, UnOp,
 };
+use crate::ast::{Formato, Literal, Regra};
+use crate::efeitos::{Efeitos, Inferido};
 use crate::types::Type;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+mod banco;
+mod openapi;
+mod servidor;
+pub use servidor::{rotas_de, tabela_de_rotas, tarefas_de};
 
 const INDENT: &str = "    ";
 
@@ -86,9 +94,208 @@ struct EmitCtx {
     /// da **declaração** do enum, e construção e padrão precisam concordar
     /// com ela em qualquer função.
     boxed: BoxedFields,
+    /// Efeitos de toda função e método do programa (T116), para decidir o
+    /// que cada chamada leva: `.await`, `Box::pin`, `?`.
+    efeitos: Rc<TabelaDeEfeitos>,
+    /// Efeitos e ciclo da função **atual**: `return` vira `return Ok(..)`
+    /// numa função falível, e uma chamada assíncrona ao mesmo ciclo leva
+    /// `Box::pin`.
+    funcao: Inferido,
+    /// O programa chama `json.*` (T117): records e enums ganham
+    /// `Serialize`/`Deserialize`. Vale para todos os módulos, porque um
+    /// record de um módulo pode ser codificado em outro.
+    json: bool,
+    /// O programa tem `modelo` (T150): o `titan-db` entra, os modelos ganham
+    /// o `titan_db::Modelo` e os enums sem dados, a conversão de e para o
+    /// banco. Vale para todos os módulos, como o `json`.
+    banco: bool,
+    /// Records com `validar()` (T118), de todos os módulos — um record pode
+    /// validar um campo cujo tipo é record de outro módulo.
+    validaveis: Rc<HashSet<String>>,
+    /// O statement sendo emitido chama quem usa o estado (T126): as leituras
+    /// de variável de módulo saem como cópia (`estado_titan.xs.clone()`),
+    /// para nenhum empréstimo do estado sobreviver até a chamada. Fora
+    /// desses statements a leitura empresta, sem custo.
+    copia_estado: std::cell::Cell<bool>,
+}
+
+/// Os records com `validar()` de todos os programas (T118).
+fn validaveis_de(programas: &[&TypedProgram]) -> HashSet<String> {
+    programas
+        .iter()
+        .flat_map(|p| p.iter())
+        .filter_map(|top| match top {
+            TypedTopLevel::Record {
+                name,
+                validavel: true,
+                ..
+            } => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `true` se algum record do programa usa `formato "regex"` (T118): o
+/// runtime entra com a feature `regex`.
+pub fn usa_regex(program: &TypedProgram) -> bool {
+    program.iter().any(|top| match top {
+        TypedTopLevel::Record { regras, .. } => regras.iter().flatten().any(|r| {
+            matches!(
+                r,
+                Regra::Formato {
+                    formato: Formato::Regex(_),
+                    ..
+                }
+            )
+        }),
+        _ => false,
+    })
+}
+
+/// `true` se algum módulo do programa chama `json.codifica` ou
+/// `json.decodifica` (T117) — só então os tipos ganham as derives do serde,
+/// e o Rust dos programas sem JSON fica byte a byte o de antes.
+pub(crate) fn usa_json(programas: &[&TypedProgram]) -> bool {
+    programas.iter().any(|programa| {
+        programa.iter().any(|top| {
+            let corpo = match top {
+                TypedTopLevel::Func { body, .. } | TypedTopLevel::Method { body, .. } => body,
+                // As rotas (T130) leem e escrevem JSON: os records e enums
+                // precisam do serde.
+                TypedTopLevel::Rotas { .. } => return true,
+                _ => return false,
+            };
+            let mut chamadas = Vec::new();
+            crate::efeitos::chamadas_do_stat(corpo, &mut chamadas);
+            chamadas
+                .iter()
+                .any(|c| matches!(c, Callee::Module { module, .. } if module == "json" || module == crate::capabilities::TESTE))
+        })
+    })
+}
+
+/// `true` se algum módulo do programa chama `web.url` (T181): o servidor
+/// confere ao subir que sabe o endereço público.
+pub(crate) fn usa_url(programas: &[&TypedProgram]) -> bool {
+    programas.iter().any(|programa| {
+        programa.iter().any(|top| {
+            let (TypedTopLevel::Func { body, .. } | TypedTopLevel::Method { body, .. }) = top else {
+                return false;
+            };
+            let mut chamadas = Vec::new();
+            crate::efeitos::chamadas_do_stat(body, &mut chamadas);
+            chamadas.iter().any(|c| matches!(c, Callee::Module { module, name } if module == "web" && name == "url"))
+        })
+    })
+}
+
+/// `true` se algum módulo do programa declara um `modelo` (T150) ou
+/// `tarefas` (T178), que têm a fila no banco: o
+/// `titan-db` entra no projeto gerado.
+pub fn usa_banco(programas: &[&TypedProgram]) -> bool {
+    programas
+        .iter()
+        .any(|p| p.iter().any(|top| matches!(top, TypedTopLevel::Modelo { .. } | TypedTopLevel::Tarefas { .. })))
+}
+
+/// As derives e o atributo de crate do serde para um record ou enum de um
+/// programa que usa JSON (T117).
+const DERIVE_JSON: &str = "#[derive(Clone, Debug, PartialEq, titan_json::serde::Serialize, titan_json::serde::Deserialize)]\n#[serde(crate = \"titan_json::serde\")]\n";
+
+/// Os efeitos inferidos (T116) de cada função e método, pelo módulo em que
+/// estão — `None` é o programa de arquivo único.
+#[derive(Debug, Default)]
+struct TabelaDeEfeitos {
+    funcs: HashMap<(Option<String>, String), Inferido>,
+    /// `(record, nome)` → (módulo que declara o record, efeitos).
+    metodos: HashMap<(String, String), (Option<String>, Inferido)>,
+}
+
+impl TabelaDeEfeitos {
+    fn de(modulos: &[(Option<&str>, &TypedProgram)]) -> Self {
+        let mut tabela = TabelaDeEfeitos::default();
+        for (modulo, programa) in modulos {
+            let modulo = modulo.map(str::to_string);
+            for top in programa.iter() {
+                match top {
+                    TypedTopLevel::Func { name, inferido, .. } => {
+                        tabela
+                            .funcs
+                            .insert((modulo.clone(), name.clone()), *inferido);
+                    }
+                    TypedTopLevel::Method {
+                        record,
+                        name,
+                        inferido,
+                        ..
+                    } => {
+                        tabela.metodos.insert(
+                            (record.clone(), name.clone()),
+                            (modulo.clone(), *inferido),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        tabela
+    }
 }
 
 impl EmitCtx {
+    /// Os efeitos de quem `callee` chama e se a chamada fecha um ciclo de
+    /// chamadas da função atual (e precisa de `Box::pin` quando assíncrona).
+    fn efeitos_da_chamada(&self, callee: &Callee) -> (Efeitos, bool) {
+        let no_ciclo = |modulo: &Option<String>, inferido: &Inferido| {
+            inferido.ciclo.is_some()
+                && inferido.ciclo == self.funcao.ciclo
+                && *modulo == self.qual.atual
+        };
+        match callee {
+            Callee::Direct(name) => {
+                if crate::builtins::lookup(name).is_some() {
+                    return (Efeitos::NENHUM, false);
+                }
+                let chave = (self.qual.atual.clone(), name.clone());
+                match self.efeitos.funcs.get(&chave) {
+                    Some(inferido) => (inferido.efeitos, no_ciclo(&chave.0, inferido)),
+                    None => (Efeitos::NENHUM, false),
+                }
+            }
+            Callee::Foreign(_) => (Efeitos::NENHUM, false),
+            Callee::Module { module, name } => match crate::capabilities::lookup_module(module) {
+                Some(capability) => (
+                    capability
+                        .find_function(name)
+                        .map_or(Efeitos::NENHUM, |f| f.efeitos),
+                    false,
+                ),
+                None => (
+                    self.efeitos
+                        .funcs
+                        .get(&(Some(module.clone()), name.clone()))
+                        .map_or(Efeitos::NENHUM, |i| i.efeitos),
+                    false,
+                ),
+            },
+            Callee::Method { recv, module, name } => {
+                let efeitos = match (&recv.ty, crate::capabilities::lookup_module(module)) {
+                    (Type::Opaque { name: tipo, .. }, Some(capability)) => capability
+                        .find_method(tipo, name)
+                        .map_or(Efeitos::NENHUM, |m| m.efeitos),
+                    _ => Efeitos::NENHUM,
+                };
+                (efeitos, false)
+            }
+            Callee::RecordMethod { record, name, .. } | Callee::Static { record, name } => {
+                match self.efeitos.metodos.get(&(record.clone(), name.clone())) {
+                    Some((modulo, inferido)) => (inferido.efeitos, no_ciclo(modulo, inferido)),
+                    None => (Efeitos::NENHUM, false),
+                }
+            }
+        }
+    }
+
     /// Atalho de leitura para os nomes de parâmetro composto, que é como os
     /// três pontos de decisão de empréstimo (T30) sempre consultaram o
     /// contexto.
@@ -149,6 +356,10 @@ impl Qualificacao {
     /// `struct Token` é `Token`, e qualificá-la seria ruído — além de mudar
     /// o Rust do arquivo único, que não tem `mod` nenhum.
     fn caminho(&self, nome: &str) -> String {
+        // T177: o record de uma capability mora no crate dela.
+        if let Some(record) = crate::capabilities::record_pelo_nome(nome) {
+            return record.rust_path.to_string();
+        }
         match self.origens.get(nome) {
             Some(modulo) if Some(modulo) != self.atual.as_ref() => {
                 format!("crate::{modulo}::{nome}")
@@ -325,11 +536,184 @@ pub struct Modulo<'a> {
 /// sempre foi: sem `mod`, sem qualificação de tipo, e o shim chamando
 /// `titan_main` na raiz. A emissão multi-módulo é [`generate_modulos`].
 pub fn generate(program: &TypedProgram) -> Result<String, CodegenError> {
+    generate_nomeado(program, "app", OpcoesDoServidor::default())
+}
+
+/// [`generate`] com o nome do programa, que entra no título do documento
+/// OpenAPI de um programa com `rotas api` (T131).
+pub fn generate_nomeado(
+    program: &TypedProgram,
+    nome: &str,
+    opcoes: OpcoesDoServidor<'_>,
+) -> Result<String, CodegenError> {
     let mut out = String::new();
     let boxed = campos_boxeados(&[program]);
-    emit_itens(&mut out, program, &Qualificacao::default(), &boxed);
-    out.push_str(&entry_shim(None));
+    let efeitos = Rc::new(TabelaDeEfeitos::de(&[(None, program)]));
+    let json = usa_json(&[program]);
+    let banco = usa_banco(&[program]);
+    let validaveis = Rc::new(validaveis_de(&[program]));
+    emit_itens(
+        &mut out,
+        program,
+        &Qualificacao::default(),
+        &boxed,
+        &efeitos,
+        (json, banco),
+        &validaveis,
+    );
+    if tem_estado(program) {
+        out.push_str("/// O estado do programa (T126): o do único módulo.\npub type Estado = EstadoDoModulo;\n\n");
+    }
+    match rotas_de(program) {
+        Some(rotas) => out.push_str(
+            &servidor::Servidor {
+                rotas,
+                principal: None,
+                titulo: nome,
+                qual: &Qualificacao::default(),
+                efeitos: &efeitos,
+                estado: tem_estado(program),
+                records: &servidor::records_de(&[program]),
+                enums: &servidor::enums_de(&[program]),
+                opcoes,
+                pagina_de_erro: servidor::pagina_de_erro_de(program),
+                prefixos_api: servidor::prefixos_api_de(program),
+                usuario: servidor::usuario_de(program),
+                tarefas: servidor::tarefas_de(program),
+                usa_url: usa_url(&[program]),
+            }
+            .emitir(),
+        ),
+        None => out.push_str(&entry_shim(None, efeitos_do_main(program))),
+    }
+    emit_idioma(&mut out, rotas_de(program).is_some(), opcoes.idiomas);
     Ok(out)
+}
+
+/// O que o `[web]` do `titan.toml` diz ao servidor gerado.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpcoesDoServidor<'a> {
+    /// O módulo de `sementes` (T154), com a `semear()`.
+    pub sementes: Option<&'a str>,
+    /// `limite_de_envio` (T175), em bytes; `None`, o padrão do `titan-web`.
+    pub limite_de_envio: Option<u64>,
+    /// O programa importa `arquivos` (T176): o servidor confere o destino ao
+    /// subir.
+    pub arquivos: bool,
+    /// Importa `email` (T177): confere a configuração dele ao subir.
+    pub email: bool,
+    /// Os idiomas de `traducoes/` (T184), o pt-BR primeiro. Vazio num
+    /// programa sem elas.
+    pub idiomas: &'a [String],
+    /// Os provedores de `[web.oidc]` (T185), se o programa importa `oidc`.
+    pub oidc: &'a [crate::manifesto::ProvedorOidc],
+    /// Os testes (T188), no executável do `titan testar`: o `main` dele os
+    /// roda, em vez de subir o programa. Vazio no programa comum.
+    pub testes: &'a [TesteDoPrograma],
+}
+
+/// Uma `function teste_x()` de um módulo de `testes/` (T188).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TesteDoPrograma {
+    /// O módulo no grafo (`testes_gastos`).
+    pub modulo: String,
+    pub nome: String,
+    pub linha: usize,
+}
+
+/// O que o executável de testes sabe do programa (T189): os campos do
+/// `titan_teste::Programa`, já em Rust. O padrão é o de um programa sem
+/// servidor e sem banco.
+#[derive(Default)]
+struct ProgramaEmTeste {
+    /// O que vem antes de tudo no `main`.
+    inicio: String,
+    ambiente: Vec<(String, &'static str)>,
+    /// O corpo do que o servidor faz ao subir, sem o `Ok(())`.
+    prepara: String,
+    /// O `migracao` do programa (`comando_de_migracao` ou o com fila).
+    migra: Option<&'static str>,
+    /// O módulo do servidor gerado, se há um.
+    servidor: Option<&'static str>,
+    tarefas: bool,
+}
+
+/// O que um programa com banco faz ao subir (T152, T153).
+const ABRE_O_BANCO: &str = "            titan_db::abre().await.map_err(|e| e.to_string())?;\n            \
+     titan_db::confere_migracoes(crate::TITAN_MIGRACOES).await?;\n";
+
+/// A tabela dos testes e o `main` do executável de testes (T188).
+fn main_de_testes(testes: &[TesteDoPrograma], efeitos: &TabelaDeEfeitos, p: &ProgramaEmTeste) -> String {
+    let mut out = String::from(
+        "/// Os testes de `testes/` (T188): cada um roda num processo só dele.\n\
+         const TITAN_TESTES: &[titan_teste::Teste] = &[\n",
+    );
+    let i2 = INDENT.repeat(2);
+    for t in testes {
+        let e = efeitos
+            .funcs
+            .get(&(Some(t.modulo.clone()), t.nome.clone()))
+            .map(|i| i.efeitos)
+            .unwrap_or_default();
+        let estado = if e.estado { format!("{i2}let mut estado = crate::Estado::novo();\n") } else { String::new() };
+        out.push_str(&format!(
+            "{INDENT}titan_teste::Teste {{ arquivo: {:?}, nome: {:?}, linha: {}, roda: || Box::pin(async {{\n\
+             {estado}\
+             {i2}crate::{}::{}({}){}{};\n\
+             {i2}Ok(())\n\
+             {INDENT}}}) }},\n",
+            crate::grafo::arquivo_de_teste(&t.modulo),
+            t.nome,
+            t.linha,
+            ident(&t.modulo),
+            mangle_fn_name(&t.nome),
+            if e.estado { "&mut estado" } else { "" },
+            if e.assincrono { ".await" } else { "" },
+            if e.falivel { "?" } else { "" },
+        ));
+    }
+    let i3 = INDENT.repeat(3);
+    let migra = p.migra.map_or("None".to_string(), |comando| {
+        format!("Some(|| titan_db::{comando}(crate::TITAN_MIGRACOES, &[\"aplicar\".to_string()]))")
+    });
+    let (atende, entra) = match p.servidor {
+        None => ("None".to_string(), "None"),
+        // Um `app` só: o estado dos módulos passa de um pedido ao outro.
+        Some(modulo) => (
+            format!(
+                "Some(|p| Box::pin(async move {{\n\
+                 {i3}static APP: std::sync::OnceLock<titan_web::axum::Router> = std::sync::OnceLock::new();\n\
+                 {i3}let app = APP.get_or_init({modulo}::app).clone();\n\
+                 {i3}titan_web::atende_aqui(app, &p.metodo, &p.caminho, &p.cabecalhos, p.corpo).await\n\
+                 {i2}}}))"
+            ),
+            "Some(titan_web::cookie_de_quem_entrou)",
+        ),
+    };
+    let tarefas = match p.servidor {
+        Some(modulo) if p.tarefas => format!("Some(|| Box::pin(titan_tarefas::roda_a_fila({modulo}::TAREFAS)))"),
+        _ => "None".to_string(),
+    };
+    let ambiente: Vec<String> = p.ambiente.iter().map(|(n, v)| format!("({n:?}, {v:?})")).collect();
+    out.push_str(&format!(
+        "];\n\n\
+         fn main() {{\n\
+         {}\
+         {INDENT}titan_teste::principal(titan_teste::Programa {{\n\
+         {i2}testes: TITAN_TESTES,\n\
+         {i2}ambiente: &[{}],\n\
+         {i2}prepara: || Box::pin(async {{\n{}{i3}Ok(())\n{i2}}}),\n\
+         {i2}migra: {migra},\n\
+         {i2}atende: {atende},\n\
+         {i2}entra: {entra},\n\
+         {i2}tarefas: {tarefas},\n\
+         {INDENT}}})\n\
+         }}\n",
+        p.inicio,
+        ambiente.join(", "),
+        p.prepara,
+    ));
+    out
 }
 
 /// Gera o `main.rs` de um programa **multi-módulo** (T82): um `mod` Rust por
@@ -353,15 +737,36 @@ pub fn generate(program: &TypedProgram) -> Result<String, CodegenError> {
 /// `titan.toml` sem antes o usuário ver o erro de módulo desconhecido. Ainda
 /// assim o nome passa por [`ident`], pela mesma disciplina de todo
 /// identificador que este backend escreve.
-pub fn generate_modulos(modulos: &[Modulo<'_>], principal: usize) -> Result<String, CodegenError> {
+pub fn generate_modulos(
+    modulos: &[Modulo<'_>],
+    principal: usize,
+    opcoes: OpcoesDoServidor<'_>,
+) -> Result<String, CodegenError> {
     let qual = qualificacao_de(modulos);
     let programas: Vec<&TypedProgram> = modulos.iter().map(|m| m.programa).collect();
     let boxed = campos_boxeados(&programas);
+    let efeitos = Rc::new(TabelaDeEfeitos::de(
+        &modulos
+            .iter()
+            .map(|m| (Some(m.nome), m.programa))
+            .collect::<Vec<_>>(),
+    ));
+    let json = usa_json(&programas);
+    let banco = usa_banco(&programas);
+    let validaveis = Rc::new(validaveis_de(&programas));
     let mut out = String::new();
 
     for modulo in modulos {
         let mut corpo = String::new();
-        emit_itens(&mut corpo, modulo.programa, &qual.em(modulo.nome), &boxed);
+        emit_itens(
+            &mut corpo,
+            modulo.programa,
+            &qual.em(modulo.nome),
+            &boxed,
+            &efeitos,
+            (json, banco),
+            &validaveis,
+        );
 
         out.push_str("pub mod ");
         out.push_str(&ident(modulo.nome));
@@ -375,10 +780,68 @@ pub fn generate_modulos(modulos: &[Modulo<'_>], principal: usize) -> Result<Stri
         out.push_str("}\n\n");
     }
 
+    let com_estado: Vec<&str> = modulos
+        .iter()
+        .filter(|m| tem_estado(m.programa))
+        .map(|m| m.nome)
+        .collect();
+    if !com_estado.is_empty() {
+        out.push_str("/// O estado do programa (T126): as variáveis de cada módulo.\n#[derive(Clone)]\npub struct Estado {\n");
+        for nome in &com_estado {
+            out.push_str(&format!(
+                "{INDENT}pub {}: crate::{}::EstadoDoModulo,\n",
+                ident(nome),
+                ident(nome)
+            ));
+        }
+        out.push_str(&format!("}}\n\nimpl Estado {{\n{INDENT}pub fn novo() -> Self {{\n{INDENT}{INDENT}Estado {{\n"));
+        for nome in &com_estado {
+            out.push_str(&format!(
+                "{INDENT}{INDENT}{INDENT}{}: crate::{}::EstadoDoModulo::novo(),\n",
+                ident(nome),
+                ident(nome)
+            ));
+        }
+        out.push_str(&format!("{INDENT}{INDENT}}}\n{INDENT}}}\n}}\n\n"));
+    }
+
     let principal = modulos.get(principal).ok_or_else(|| {
         CodegenError("o módulo principal não está na lista de módulos.".to_string())
     })?;
-    out.push_str(&entry_shim(Some(principal.nome)));
+    match rotas_de(principal.programa) {
+        Some(rotas) => out.push_str(
+            &servidor::Servidor {
+                rotas,
+                principal: Some(principal.nome),
+                titulo: principal.nome,
+                qual: &qual,
+                efeitos: &efeitos,
+                estado: !com_estado.is_empty(),
+                records: &servidor::records_de(&programas),
+                enums: &servidor::enums_de(&programas),
+                opcoes,
+                pagina_de_erro: servidor::pagina_de_erro_de(principal.programa),
+                prefixos_api: servidor::prefixos_api_de(principal.programa),
+                usuario: servidor::usuario_de(principal.programa),
+                tarefas: servidor::tarefas_de(principal.programa),
+                usa_url: usa_url(&programas),
+            }
+            .emitir(),
+        ),
+        None if !opcoes.testes.is_empty() => {
+            let mut p = ProgramaEmTeste::default();
+            if usa_banco(&programas) {
+                p.migra = Some("comando_de_migracao");
+                p.prepara = ABRE_O_BANCO.to_string();
+            }
+            out.push_str(&main_de_testes(opcoes.testes, &efeitos, &p));
+        }
+        None => out.push_str(&entry_shim(
+            Some(principal.nome),
+            efeitos_do_main(principal.programa),
+        )),
+    }
+    emit_idioma(&mut out, rotas_de(principal.programa).is_some(), opcoes.idiomas);
     Ok(out)
 }
 
@@ -429,17 +892,42 @@ fn emit_itens(
     program: &TypedProgram,
     qual: &Qualificacao,
     boxed: &BoxedFields,
+    efeitos: &Rc<TabelaDeEfeitos>,
+    (json, banco): (bool, bool),
+    validaveis: &Rc<HashSet<String>>,
 ) {
     let ctx = EmitCtx {
         qual: qual.clone(),
         params: HashSet::new(),
         boxed: boxed.clone(),
+        efeitos: Rc::clone(efeitos),
+        funcao: Inferido::default(),
+        json,
+        banco,
+        validaveis: Rc::clone(validaveis),
+        copia_estado: std::cell::Cell::new(false),
     };
 
     for top in program {
-        if let TypedTopLevel::Record { name, fields, .. } = top {
-            emit_record_struct(out, name, fields, qual);
+        if let TypedTopLevel::Record {
+            name,
+            fields,
+            regras,
+            validavel,
+            ..
+        } = top
+        {
+            let modelo = program.iter().find_map(|t| match t {
+                TypedTopLevel::Modelo { meta, .. } if meta.nome == *name => Some(meta),
+                _ => None,
+            });
+            emit_record_struct(out, name, fields, regras, qual, json, modelo);
             out.push('\n');
+            emit_record_impl(out, name, program, &ctx);
+            if let Some(meta) = modelo.filter(|_| banco) {
+                banco::emit_modelo(out, meta, fields, *validavel, qual);
+                out.push('\n');
+            }
         }
     }
 
@@ -447,6 +935,11 @@ fn emit_itens(
         if let TypedTopLevel::Enum { name, variants, .. } = top {
             emit_enum(out, name, variants, &ctx);
             out.push('\n');
+            if banco && variants.iter().all(|(_, campos)| campos.is_empty()) {
+                let nomes: Vec<String> = variants.iter().map(|(v, _)| v.clone()).collect();
+                banco::emit_enum(out, name, &nomes);
+                out.push('\n');
+            }
         }
     }
 
@@ -467,12 +960,56 @@ fn emit_itens(
         }
     }
 
+    emit_estado_do_modulo(out, program, &ctx);
+
     for top in program {
         if matches!(top, TypedTopLevel::Func { .. }) {
-            emit_toplevel(out, top, &ctx.boxed, qual);
+            emit_toplevel(out, top, &ctx);
             out.push('\n');
         }
     }
+}
+
+/// As variáveis de módulo (T126) como um `struct` do módulo, com o valor
+/// inicial de cada uma em `novo()`. Sem variável, não sai nada.
+fn emit_estado_do_modulo(out: &mut String, program: &TypedProgram, ctx: Ctx) {
+    let vars: Vec<(&String, &Type, &TypedExp)> = program
+        .iter()
+        .filter_map(|top| match top {
+            TypedTopLevel::Var {
+                name, ty, value, ..
+            } => Some((name, ty, value)),
+            _ => None,
+        })
+        .collect();
+    if vars.is_empty() {
+        return;
+    }
+    out.push_str("/// As variáveis deste módulo (T126).\n#[derive(Clone)]\npub struct EstadoDoModulo {\n");
+    for (nome, ty, _) in &vars {
+        out.push_str(&format!(
+            "{INDENT}pub {}: {},\n",
+            ident(nome),
+            rust_type_name(ty, &ctx.qual)
+        ));
+    }
+    out.push_str("}\n\nimpl EstadoDoModulo {\n");
+    out.push_str(&format!("{INDENT}pub fn novo() -> Self {{\n{INDENT}{INDENT}EstadoDoModulo {{\n"));
+    for (nome, ty, valor) in &vars {
+        out.push_str(&format!(
+            "{INDENT}{INDENT}{INDENT}{}: {},\n",
+            ident(nome),
+            emit_slot_value(ty, valor, ctx)
+        ));
+    }
+    out.push_str(&format!("{INDENT}{INDENT}}}\n{INDENT}}}\n}}\n\n"));
+}
+
+/// `true` se o programa tem alguma variável de módulo (T126).
+fn tem_estado(program: &TypedProgram) -> bool {
+    program
+        .iter()
+        .any(|top| matches!(top, TypedTopLevel::Var { .. }))
 }
 
 /// Indenta um nível o corpo de um `mod` (T82) — linha em branco fica em
@@ -502,13 +1039,50 @@ fn emit_record_struct(
     out: &mut String,
     name: &str,
     fields: &[(String, Type)],
+    regras: &[Vec<Regra>],
     qual: &Qualificacao,
+    json: bool,
+    modelo: Option<&crate::checker::MetaModelo>,
 ) {
-    out.push_str("#[derive(Clone, Debug, PartialEq)]\n");
+    out.push_str(if json {
+        DERIVE_JSON
+    } else {
+        "#[derive(Clone, Debug, PartialEq)]\n"
+    });
     out.push_str("pub struct ");
     out.push_str(name);
     out.push_str(" {\n");
     for (fname, fty) in fields {
+        // Campo renomeado no Rust (`self` → `self_titan`) mantém no JSON o
+        // nome do Titan; o `r#` de palavra reservada o serde já tira.
+        let rust = ident(fname);
+        if json && rust != *fname && !rust.starts_with("r#") {
+            out.push_str(INDENT);
+            out.push_str(&format!("#[serde(rename = {fname:?})]\n"));
+        }
+        // `padrao` (T118): o campo ausente no JSON recebe o valor padrão.
+        if json
+            && regras
+                .get(i_campo(fields, fname))
+                .is_some_and(|r| crate::regras::padrao(r).is_some())
+        {
+            out.push_str(INDENT);
+            out.push_str(&format!(
+                "#[serde(default = \"{name}::titan_padrao_{fname}\")]\n"
+            ));
+        }
+        // Modelo (T148): a relação não carregada e o campo `privado` ficam
+        // fora do JSON; a relação ausente na entrada é a não carregada.
+        if json && matches!(fty, Type::Relacao { .. }) {
+            out.push_str(INDENT);
+            out.push_str(
+                "#[serde(default, skip_serializing_if = \"titan_runtime::Relacao::nao_esta_carregada\")]\n",
+            );
+        }
+        if json && modelo.is_some_and(|m| m.privado(fname)) {
+            out.push_str(INDENT);
+            out.push_str("#[serde(skip_serializing)]\n");
+        }
         out.push_str(INDENT);
         out.push_str("pub ");
         out.push_str(&ident(fname));
@@ -529,7 +1103,14 @@ fn emit_record_struct(
 /// (`Vermelho`, não `Vermelho()`) — o segundo compilaria, mas o padrão
 /// `Cor::Vermelho` do `match` não casaria com ele.
 fn emit_enum(out: &mut String, name: &str, variants: &[(String, Vec<Type>)], ctx: Ctx) {
-    out.push_str("#[derive(Clone, Debug, PartialEq)]\n");
+    if ctx.json {
+        // Enum com etiqueta (T117): `{"tipo": "Circulo", "dados": 1.5}`; a
+        // variante sem campo sai só com o `tipo`.
+        out.push_str(DERIVE_JSON);
+        out.push_str("#[serde(tag = \"tipo\", content = \"dados\")]\n");
+    } else {
+        out.push_str("#[derive(Clone, Debug, PartialEq)]\n");
+    }
     out.push_str("pub enum ");
     out.push_str(name);
     out.push_str(" {\n");
@@ -574,7 +1155,15 @@ fn rust_field_type_name(ty: &Type, boxeado: bool, qual: &Qualificacao) -> String
 /// falhar. Colisão com o `fn main` do shim não é possível — o checker recusa
 /// redeclarar um nome já declarado, e `main` em Titan é uma `function`
 /// comum, que o mangling afasta.
+///
+/// O `allow` cobre o lint `suspicious_runtime_symbol_definitions` (rustc
+/// 1.99, ADR 0027): declarar `strlen` ou `memcpy`, símbolos que a std também
+/// usa, com `integer` (`i64`) no lugar do `size_t` (`usize`) dispara o aviso.
+/// O Titan não tem tipo para `size_t`, e nos alvos de 64 bits os dois têm o
+/// mesmo tamanho e passam no mesmo registrador; é o caso "signature is
+/// compatible" para o qual o próprio lint manda desligá-lo.
 fn emit_foreign_extern(out: &mut String, name: &str, params: &[(String, Type)], rettypes: &[Type]) {
+    out.push_str("#[allow(suspicious_runtime_symbol_definitions)]\n");
     out.push_str("unsafe extern \"C\" {\n");
     out.push_str(INDENT);
     out.push_str("fn ");
@@ -640,17 +1229,52 @@ fn c_abi_rettype_name(rettypes: &[Type]) -> Option<String> {
 /// `principal` é o `mod` onde a `main` do Titan foi parar na emissão
 /// multi-módulo (T82); `None` é o arquivo único, em que ela está na raiz e o
 /// shim sai exatamente como sempre saiu.
-fn entry_shim(principal: Option<&str>) -> String {
+///
+/// Com efeitos (T116), a chamada ganha as camadas que o `fn main` do Rust
+/// não pode ter: um `main` assíncrono roda no executor do runtime
+/// (`titan_runtime::executar`, que só existe com a feature `assincrono`), e
+/// um falível passa por `titan_runtime::encerrar`, que imprime a mensagem
+/// do erro e devolve o código 1 — o mesmo que `abortar` sempre fez.
+fn entry_shim(principal: Option<&str>, efeitos: Efeitos) -> String {
     let alvo = match principal {
         Some(modulo) => format!("crate::{}::titan_main", ident(modulo)),
         None => "titan_main".to_string(),
     };
+    let mut chamada = if efeitos.estado {
+        format!("{alvo}(&mut args, &mut estado)")
+    } else {
+        format!("{alvo}(&mut args)")
+    };
+    if efeitos.assincrono {
+        chamada = format!("titan_runtime::executar({chamada})");
+    }
+    if efeitos.falivel {
+        chamada = format!("titan_runtime::encerrar({chamada})");
+    }
+    let estado = if efeitos.estado {
+        format!("{INDENT}let mut estado = crate::Estado::novo();\n")
+    } else {
+        String::new()
+    };
     format!(
         "fn main() {{\n\
          {INDENT}let mut args: Vec<String> = std::env::args().skip(1).collect();\n\
-         {INDENT}std::process::exit({alvo}(&mut args) as i32);\n\
+         {estado}\
+         {INDENT}std::process::exit({chamada} as i32);\n\
          }}\n"
     )
+}
+
+/// Os efeitos da `main` do Titan (T116) — o que decide a forma do shim de
+/// entrada e, no driver, se o runtime precisa do executor assíncrono.
+pub fn efeitos_do_main(program: &TypedProgram) -> Efeitos {
+    program
+        .iter()
+        .find_map(|top| match top {
+            TypedTopLevel::Func { name, inferido, .. } if name == "main" => Some(inferido.efeitos),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Prefixo de mangling para nomes de função Titan, evitando colisão com o
@@ -694,13 +1318,14 @@ fn ident(name: &str) -> String {
     }
 }
 
-fn emit_toplevel(out: &mut String, top: &TypedTopLevel, boxed: &BoxedFields, qual: &Qualificacao) {
+fn emit_toplevel(out: &mut String, top: &TypedTopLevel, base: &EmitCtx) {
     let TypedTopLevel::Func {
         islocal,
         name,
         params,
         rettypes,
         body,
+        inferido,
         ..
     } = top
     else {
@@ -709,12 +1334,399 @@ fn emit_toplevel(out: &mut String, top: &TypedTopLevel, boxed: &BoxedFields, qua
         unreachable!("`generate` só encaminha `TypedTopLevel::Func` a `emit_toplevel`")
     };
 
-    if *islocal {
-        // `local function` não é visível fora do arquivo gerado.
-    } else {
+    emit_fn(out, !*islocal, name, params, rettypes, body, *inferido, base);
+}
+
+/// `impl Produto { ... }` com os métodos e as funções associadas do record
+/// (T115), logo depois da `struct`. Sem nenhum, não emite nada — o Rust dos
+/// programas sem métodos fica byte a byte o de antes.
+///
+/// Os métodos saem como **funções associadas** que recebem o receptor como
+/// `self_titan: &mut Produto`, e não como `&mut self` do Rust: dentro do
+/// corpo o receptor é um parâmetro composto como qualquer outro (ADR 0007),
+/// e todo o resto do backend (empréstimos, lugares, `ident("self")`) já sabe
+/// lidar com ele sem um caso especial.
+fn emit_record_impl(out: &mut String, record: &str, program: &TypedProgram, base: &EmitCtx) {
+    let mut corpo = String::new();
+    for top in program {
+        let TypedTopLevel::Method {
+            record: dono,
+            name,
+            estatico,
+            params,
+            rettypes,
+            body,
+            inferido,
+            ..
+        } = top
+        else {
+            continue;
+        };
+        if dono != record {
+            continue;
+        }
+        let mut todos = Vec::with_capacity(params.len() + 1);
+        if !*estatico {
+            todos.push((
+                "self".to_string(),
+                Type::Record {
+                    name: record.to_string(),
+                    fields: Vec::new(),
+                },
+            ));
+        }
+        todos.extend(params.iter().cloned());
+        if !corpo.is_empty() {
+            corpo.push('\n');
+        }
+        emit_fn(&mut corpo, true, name, &todos, rettypes, body, *inferido, base);
+    }
+    if let Some(TypedTopLevel::Record {
+        fields,
+        regras,
+        validavel,
+        ..
+    }) = program
+        .iter()
+        .find(|t| matches!(t, TypedTopLevel::Record { name, .. } if name == record))
+    {
+        if *validavel {
+            if !corpo.is_empty() {
+                corpo.push('\n');
+            }
+            emit_validar(&mut corpo, record, fields, regras, base);
+        }
+        if base.json {
+            for ((campo, ty), rs) in fields.iter().zip(regras) {
+                if let Some(valor) = crate::regras::padrao(rs) {
+                    if !corpo.is_empty() {
+                        corpo.push('\n');
+                    }
+                    corpo.push_str(&format!(
+                        "pub fn titan_padrao_{campo}() -> {} {{\n{INDENT}{}\n}}\n",
+                        rust_type_name(ty, &base.qual),
+                        literal_rust(valor, ty)
+                    ));
+                }
+            }
+        }
+    }
+    if corpo.is_empty() {
+        return;
+    }
+    out.push_str("impl ");
+    out.push_str(record);
+    out.push_str(" {\n");
+    out.push_str(&indentar(corpo.trim_end_matches('\n')));
+    out.push_str("}\n\n");
+}
+
+fn i_campo(fields: &[(String, Type)], nome: &str) -> usize {
+    fields.iter().position(|(n, _)| n == nome).unwrap_or(usize::MAX)
+}
+
+/// Um literal de regra (T118) como valor Rust do tipo do campo.
+fn literal_rust(valor: &Literal, ty: &Type) -> String {
+    if let Type::Option { base } = ty {
+        return match valor {
+            Literal::Nil => "None".to_string(),
+            outro => format!("Some({})", literal_rust(outro, base)),
+        };
+    }
+    if *ty == Type::Decimal
+        && let Some(d) = crate::regras::literal_como_decimal(valor)
+    {
+        return format!("titan_runtime::Decimal::lit({}, {})", d.mantissa(), d.casas());
+    }
+    match (valor, ty) {
+        (Literal::Nil, _) => "()".to_string(),
+        (Literal::Boolean(b), _) => b.to_string(),
+        (Literal::Integer(n), Type::Float) => format!("{:?}", *n as f64),
+        (Literal::Integer(n), _) => n.to_string(),
+        (Literal::Float(f), _) => format!("{f:?}"),
+        (Literal::String(s), _) => format!("{s:?}.to_string()"),
+    }
+}
+
+/// `validar()` de um record (T118): o mapa caminho do campo → mensagem, com
+/// a primeira regra que falhar em cada caminho. As mensagens vêm do
+/// `titan_runtime::validacao`; aqui só se decide o que chamar.
+fn emit_validar(
+    out: &mut String,
+    record: &str,
+    fields: &[(String, Type)],
+    regras: &[Vec<Regra>],
+    base: &EmitCtx,
+) {
+    out.push_str(&format!(
+        "pub fn titan_validar(self_titan: &mut {record}) -> std::collections::HashMap<String, String> {{\n"
+    ));
+    out.push_str(&format!(
+        "{INDENT}let mut erros: std::collections::HashMap<String, String> = std::collections::HashMap::new();\n"
+    ));
+    let mut contador = 0;
+    for ((campo, ty), rs) in fields.iter().zip(regras) {
+        let valor = format!("self_titan.{}", ident(campo));
+        let caminho = format!("{campo:?}");
+        emit_validacao_valor(out, 1, &valor, ty, rs, &caminho, base, &mut contador);
+    }
+    out.push_str(&format!("{INDENT}erros\n}}\n"));
+}
+
+/// Os arquivos de um campo (T175) como `&[titan_web::Arquivo]`.
+fn fatia_de_arquivos(valor: &str, ty: &Type) -> String {
+    match ty {
+        Type::Array { .. } => format!("{valor}.as_slice()"),
+        _ => format!("std::slice::from_ref(&{valor})"),
+    }
+}
+
+/// `true` se `ty` alcança um record com `validar()`.
+fn alcanca_validavel(ty: &Type, validaveis: &HashSet<String>) -> bool {
+    let mut nomes = Vec::new();
+    crate::regras::records_alcancados(ty, &mut nomes);
+    nomes.iter().any(|n| validaveis.contains(n))
+}
+
+/// As chamadas que conferem as regras de um valor que não é opcional, uma por
+/// regra. `erros` é o mapa de quem as escreve.
+fn linhas_das_regras(valor: &str, ty: &Type, regras: &[Regra], caminho: &str) -> Vec<String> {
+    let v = "titan_runtime::validacao";
+    let mut linhas = Vec::new();
+    for regra in regras {
+        let linha = match (regra, ty) {
+            (Regra::Tamanho { min, max, .. }, Type::String) => format!(
+                "{v}::tamanho_texto(&mut erros, {caminho}, {valor}.as_str(), {min}, {max});"
+            ),
+            (Regra::Tamanho { min, max, .. }, Type::Array { .. }) => format!(
+                "{v}::tamanho_itens(&mut erros, {caminho}, {valor}.len(), {min}, {max}, \"item\", \"itens\");"
+            ),
+            (Regra::Tamanho { min, max, .. }, Type::Map { .. }) => format!(
+                "{v}::tamanho_itens(&mut erros, {caminho}, {valor}.len(), {min}, {max}, \"entrada\", \"entradas\");"
+            ),
+            (Regra::Minimo { valor: m, .. }, Type::Integer) => format!(
+                "{v}::minimo_inteiro(&mut erros, {caminho}, {valor}, {});",
+                literal_rust(m, ty)
+            ),
+            (Regra::Minimo { valor: m, .. }, Type::Float) => format!(
+                "{v}::minimo_float(&mut erros, {caminho}, {valor}, {});",
+                literal_rust(m, ty)
+            ),
+            (Regra::Maximo { valor: m, .. }, Type::Integer) => format!(
+                "{v}::maximo_inteiro(&mut erros, {caminho}, {valor}, {});",
+                literal_rust(m, ty)
+            ),
+            (Regra::Maximo { valor: m, .. }, Type::Float) => format!(
+                "{v}::maximo_float(&mut erros, {caminho}, {valor}, {});",
+                literal_rust(m, ty)
+            ),
+            (Regra::Minimo { valor: m, .. }, Type::Decimal) => format!(
+                "{v}::minimo_decimal(&mut erros, {caminho}, {valor}, {});",
+                literal_rust(m, ty)
+            ),
+            (Regra::Maximo { valor: m, .. }, Type::Decimal) => format!(
+                "{v}::maximo_decimal(&mut erros, {caminho}, {valor}, {});",
+                literal_rust(m, ty)
+            ),
+            (Regra::Formato { formato, .. }, Type::String) => match formato {
+                Formato::Email => format!("{v}::email(&mut erros, {caminho}, {valor}.as_str());"),
+                Formato::Url => format!("{v}::url(&mut erros, {caminho}, {valor}.as_str());"),
+                Formato::Regex(p) => format!(
+                    "{v}::formato(&mut erros, {caminho}, {valor}.as_str(), {p:?});"
+                ),
+            },
+            (Regra::UmDe { valores, .. }, Type::String) => {
+                let opcoes: Vec<String> = valores
+                    .iter()
+                    .filter_map(|l| match l {
+                        Literal::String(s) => Some(format!("{s:?}")),
+                        _ => None,
+                    })
+                    .collect();
+                format!(
+                    "{v}::um_de_texto(&mut erros, {caminho}, {valor}.as_str(), &[{}]);",
+                    opcoes.join(", ")
+                )
+            }
+            (Regra::UmDe { valores, .. }, Type::Integer) => {
+                let opcoes: Vec<String> = valores
+                    .iter()
+                    .filter_map(|l| match l {
+                        Literal::Integer(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                    .collect();
+                format!(
+                    "{v}::um_de_inteiro(&mut erros, {caminho}, {valor}, &[{}]);",
+                    opcoes.join(", ")
+                )
+            }
+            // T175: um arquivo, ou cada um de uma lista.
+            (Regra::TamanhoMaximo { escrito, .. }, _) => format!(
+                "titan_web::arquivo::tamanho_maximo(&mut erros, {caminho}, {}, {}, {escrito:?});",
+                fatia_de_arquivos(valor, ty),
+                crate::regras::bytes_do_tamanho(escrito).expect("o tamanho já foi conferido")
+            ),
+            (Regra::Tipos { tipos, .. }, _) => format!(
+                "titan_web::arquivo::tipos(&mut erros, {caminho}, {}, &{tipos:?});",
+                fatia_de_arquivos(valor, ty)
+            ),
+            // `padrao` não valida; o resto o checker já recusou.
+            _ => continue,
+        };
+        linhas.push(linha);
+    }
+    linhas
+}
+
+/// As regras de um campo que o formulário já leu (`Some(c)`), quando outro
+/// campo não se leu (T198): sem o record inteiro não há `titan_validar`, e a
+/// pessoa só saberia deste erro no envio seguinte.
+fn regras_do_campo_lido(lido: &str, campo: &str, ty: &Type, regras: &[Regra]) -> String {
+    let (opcional, dentro) = match ty {
+        Type::Option { base } => (true, base.as_ref()),
+        _ => (false, ty),
+    };
+    // O número é uma cópia; o resto, uma referência, sem parênteses à toa
+    // (o rustc os avisa).
+    let numero = matches!(dentro, Type::Integer | Type::Float | Type::Decimal);
+    let valor = if crate::regras::campo_de_arquivo(dentro) && !matches!(dentro, Type::Array { .. }) { "*c" } else { "c" };
+    let linhas = linhas_das_regras(valor, dentro, regras, &format!("{campo:?}"));
+    if linhas.is_empty() {
+        return String::new();
+    }
+    format!(
+        "if let {} = {}{lido} {{ {} }} ",
+        if opcional { "Some(Some(c))" } else { "Some(c)" },
+        if numero { "" } else { "&" },
+        linhas.join(" ")
+    )
+}
+
+/// A validação de um valor: `valor` é um lugar Rust do tipo de `ty`;
+/// `caminho`, uma expressão `&str` com o caminho do campo.
+#[allow(clippy::too_many_arguments)]
+fn emit_validacao_valor(
+    out: &mut String,
+    depth: usize,
+    valor: &str,
+    ty: &Type,
+    regras: &[Regra],
+    caminho: &str,
+    base: &EmitCtx,
+    contador: &mut usize,
+) {
+    let tem_regra = crate::regras::valida_algo(regras);
+    let aninhado = alcanca_validavel(ty, &base.validaveis);
+    if !tem_regra && !aninhado {
+        return;
+    }
+    let pad = INDENT.repeat(depth);
+    // Opcional: as regras valem quando há valor.
+    if let Type::Option { base: dentro } = ty {
+        *contador += 1;
+        let v = format!("v{contador}");
+        out.push_str(&format!("{pad}if let Some({v}) = &mut {valor} {{\n"));
+        emit_validacao_valor(
+            out,
+            depth + 1,
+            &format!("(*{v})"),
+            dentro,
+            regras,
+            caminho,
+            base,
+            contador,
+        );
+        out.push_str(&format!("{pad}}}\n"));
+        return;
+    }
+    for linha in linhas_das_regras(valor, ty, regras, caminho) {
+        out.push_str(&format!("{pad}{linha}\n"));
+    }
+    if !aninhado {
+        return;
+    }
+    let v = "titan_runtime::validacao";
+    match ty {
+        Type::Record { name, .. } => out.push_str(&format!(
+            "{pad}{v}::aninhado(&mut erros, {caminho}, {}::titan_validar(&mut {valor}));\n",
+            base.qual.caminho(name)
+        )),
+        Type::Array { elem } => {
+            *contador += 1;
+            let (i, e, c) = (
+                format!("i{contador}"),
+                format!("e{contador}"),
+                format!("c{contador}"),
+            );
+            out.push_str(&format!(
+                "{pad}for ({i}, {e}) in {valor}.iter_mut().enumerate() {{\n"
+            ));
+            out.push_str(&format!(
+                "{pad}{INDENT}let {c} = format!(\"{{}}[{{}}]\", {caminho}, {i} + 1);\n"
+            ));
+            emit_validacao_valor(
+                out,
+                depth + 1,
+                &format!("(*{e})"),
+                elem,
+                &[],
+                &format!("{c}.as_str()"),
+                base,
+                contador,
+            );
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        Type::Map { values, .. } => {
+            *contador += 1;
+            let (k, e, c) = (
+                format!("k{contador}"),
+                format!("e{contador}"),
+                format!("c{contador}"),
+            );
+            out.push_str(&format!("{pad}for ({k}, {e}) in {valor}.iter_mut() {{\n"));
+            out.push_str(&format!(
+                "{pad}{INDENT}let {c} = format!(\"{{}}.{{}}\", {caminho}, {k});\n"
+            ));
+            emit_validacao_valor(
+                out,
+                depth + 1,
+                &format!("(*{e})"),
+                values,
+                &[],
+                &format!("{c}.as_str()"),
+                base,
+                contador,
+            );
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        _ => {}
+    }
+}
+
+/// Uma função Rust gerada a partir de uma função Titan — de topo ou, desde
+/// a T115, associada a um record.
+#[allow(clippy::too_many_arguments)]
+fn emit_fn(
+    out: &mut String,
+    publica: bool,
+    name: &str,
+    params: &[(String, Type)],
+    rettypes: &[Type],
+    body: &TypedStat,
+    inferido: Inferido,
+    base: &EmitCtx,
+) {
+    let qual = &base.qual;
+    if publica {
         out.push_str("pub ");
     }
 
+    // T116: efeito assíncrono vira `async fn`; falível, `Result<_, Erro>`.
+    // Sem efeito, a assinatura sai byte a byte a de antes.
+    if inferido.efeitos.assincrono {
+        out.push_str("async ");
+    }
     out.push_str("fn ");
     out.push_str(&mangle_fn_name(name));
     out.push('(');
@@ -728,13 +1740,30 @@ fn emit_toplevel(out: &mut String, top: &TypedTopLevel, boxed: &BoxedFields, qua
                 // `_nome` já não colide com palavra-chave do Rust.
                 format!("_{name}")
             };
-            format!("{rust_name}: {}", rust_param_type_name(ty, qual))
+            // T186: o ramo que muda um parâmetro opcional estreitado escreve
+            // por um `&mut` dele ([`emit_narrowed_block`]). Num `local` é o
+            // checker que marca o `mut`; parâmetro não passa por lá.
+            let mutavel = if matches!(ty, Type::Option { .. }) && muda_estreitado(body, name) { "mut " } else { "" };
+            format!("{mutavel}{rust_name}: {}", rust_param_type_name(ty, qual))
         })
         .collect();
+    let mut param_list = param_list;
+    // T126: quem usa o estado recebe-o por último — os argumentos são
+    // avaliados antes dele, então `f(x[1], estado_titan)` lê `x` e só depois
+    // empresta o estado inteiro.
+    if inferido.efeitos.estado {
+        param_list.push("estado_titan: &mut crate::Estado".to_string());
+    }
     out.push_str(&param_list.join(", "));
     out.push(')');
 
-    if let Some(ret) = rust_rettype_name(rettypes, qual) {
+    let ret = rust_rettype_name(rettypes, qual);
+    let sem_valor = ret.is_none();
+    if inferido.efeitos.falivel {
+        out.push_str(" -> Result<");
+        out.push_str(ret.as_deref().unwrap_or("()"));
+        out.push_str(", titan_runtime::Erro>");
+    } else if let Some(ret) = ret {
         out.push_str(" -> ");
         out.push_str(&ret);
     }
@@ -751,12 +1780,45 @@ fn emit_toplevel(out: &mut String, top: &TypedTopLevel, boxed: &BoxedFields, qua
             .filter(|(_, ty)| is_composite(ty))
             .map(|(name, _)| name.clone())
             .collect(),
-        boxed: boxed.clone(),
+        boxed: base.boxed.clone(),
+        efeitos: Rc::clone(&base.efeitos),
+        funcao: inferido,
+        json: base.json,
+        banco: base.banco,
+        validaveis: Rc::clone(&base.validaveis),
+        copia_estado: std::cell::Cell::new(false),
     };
 
     out.push_str(" {\n");
     emit_block_stats(out, body, 1, &ctx);
+    // Uma função falível sem valor de retorno precisa terminar em `Ok(())`
+    // — a menos que já termine num `return` (que sai como `return Ok(())`),
+    // onde o `Ok(())` seria código inalcançável e o rustc avisaria.
+    if inferido.efeitos.falivel && sem_valor && !termina_em_retorno(body) {
+        indent(out, 1);
+        out.push_str("Ok(())\n");
+    }
     out.push_str("}\n");
+}
+
+/// `true` se todo caminho de `stat` acaba num `return` — o que o rustc
+/// também enxerga como divergente: `return`, bloco que termina num, `if`
+/// com `else` cujos ramos todos terminam, `match` cujos braços todos
+/// terminam.
+fn termina_em_retorno(stat: &TypedStat) -> bool {
+    match stat {
+        TypedStat::Return { .. } => true,
+        TypedStat::Block { stats, .. } => stats.last().is_some_and(termina_em_retorno),
+        TypedStat::If {
+            thens,
+            elsestat: Some(els),
+            ..
+        } => thens.iter().all(|t| termina_em_retorno(&t.block)) && termina_em_retorno(els),
+        TypedStat::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| termina_em_retorno(&a.body))
+        }
+        _ => false,
+    }
 }
 
 /// Nomes lidos em algum ponto do corpo (`TypedExpKind::Var`), usado para
@@ -866,7 +1928,7 @@ fn collect_referenced_names_lvalue(
     names: &mut std::collections::HashSet<String>,
 ) {
     match target {
-        TypedLValue::Name(_) => {}
+        TypedLValue::Name(_) | TypedLValue::ModVar(_) => {}
         TypedLValue::Index { base, index } => {
             collect_referenced_names_exp(base, names);
             collect_referenced_names_exp(index, names);
@@ -896,6 +1958,9 @@ fn collect_referenced_names_exp(exp: &TypedExp, names: &mut std::collections::Ha
         TypedExpKind::Var(name) => {
             names.insert(name.clone());
         }
+        // Variável de módulo (T126) não é parâmetro nem local: vem de
+        // `estado_titan`, que a assinatura declara por conta própria.
+        TypedExpKind::ModVar(_) => {}
         TypedExpKind::Call { callee, args } => {
             // `Callee::Method` (T40/T42) embute o receptor (`df` em
             // `df.soma(...)`) como uma expressão própria — se for um
@@ -903,16 +1968,24 @@ fn collect_referenced_names_exp(exp: &TypedExp, names: &mut std::collections::Ha
             // tanto quanto qualquer outro `Var`, senão a assinatura sairia
             // `_df` (`unused_variables`) mesmo com o corpo lendo `df` de
             // verdade.
-            if let Callee::Method { recv, .. } = callee {
+            if let Callee::Method { recv, .. } | Callee::RecordMethod { recv, .. } = callee {
                 collect_referenced_names_exp(recv, names);
             }
             for a in args {
                 collect_referenced_names_exp(a, names);
             }
         }
-        TypedExpKind::Concat(parts) => {
+        TypedExpKind::Concat(parts)
+        | TypedExpKind::Rota { args: parts, .. }
+        | TypedExpKind::Tarefa { args: parts, .. }
+        | TypedExpKind::Formulario { args: parts, .. } => {
             for p in parts {
                 collect_referenced_names_exp(p, names);
+            }
+        }
+        TypedExpKind::Traducao { valores, .. } => {
+            for (_, v) in valores {
+                collect_referenced_names_exp(v, names);
             }
         }
         TypedExpKind::Binop { lhs, rhs, .. } => {
@@ -925,6 +1998,26 @@ fn collect_referenced_names_exp(exp: &TypedExp, names: &mut std::collections::Ha
             collect_referenced_names_exp(index, names);
         }
         TypedExpKind::Field { base, .. } => collect_referenced_names_exp(base, names),
+        TypedExpKind::LeRelacao { exp, .. } => collect_referenced_names_exp(exp, names),
+        TypedExpKind::ConsultaDe { .. } => {}
+        TypedExpKind::PassoDeConsulta { base, passo } => {
+            collect_referenced_names_exp(base, names);
+            for v in passo.valores() {
+                collect_referenced_names_exp(v, names);
+            }
+        }
+        TypedExpKind::FimDeConsulta { base, fim } => {
+            collect_referenced_names_exp(base, names);
+            for v in fim.valores() {
+                collect_referenced_names_exp(v, names);
+            }
+        }
+        TypedExpKind::MetodoDeRegistro { alvo, metodo, .. } => {
+            collect_referenced_names_exp(alvo, names);
+            for v in metodo.valores() {
+                collect_referenced_names_exp(v, names);
+            }
+        }
         TypedExpKind::ArrayLit(exps) => {
             for e in exps {
                 collect_referenced_names_exp(e, names);
@@ -967,6 +2060,10 @@ fn collect_referenced_names_exp(exp: &TypedExp, names: &mut std::collections::Ha
         | TypedExpKind::Bool(_)
         | TypedExpKind::Integer(_)
         | TypedExpKind::Float(_)
+        | TypedExpKind::Decimal(_)
+        | TypedExpKind::Data(_)
+        | TypedExpKind::DataHora(_)
+        | TypedExpKind::RelacaoVazia
         | TypedExpKind::String(_) => {}
     }
 }
@@ -1047,7 +2144,10 @@ fn emit_narrowed_block(out: &mut String, then: &TypedThen, depth: usize, ctx: Ct
     let lidos = referenced_names(&then.block);
 
     for nome in &then.narrowed {
-        let reatribuido = assigns_to_name(&then.block, nome);
+        // Passado a quem recebe composto (`f(p)` com `p: P`, `p:salvar()`)
+        // é um `&mut`: a ligação muda como numa reatribuição, e volta ao
+        // opcional no fim do ramo.
+        let reatribuido = muda_no_ramo(&then.block, nome);
         if !lidos.contains(nome) && !reatribuido {
             continue;
         }
@@ -1055,20 +2155,21 @@ fn emit_narrowed_block(out: &mut String, then: &TypedThen, depth: usize, ctx: Ct
             continue;
         };
         let t = rust_type_name(&base, &ctx.qual);
+        let rust = ident(nome);
         if reatribuido {
             indent(out, depth);
             out.push_str(&format!(
-                "let {}: &mut Option<{t}> = &mut {nome};\n",
+                "let {}: &mut Option<{t}> = &mut {rust};\n",
                 alias_opcional(nome)
             ));
             indent(out, depth);
             out.push_str(&format!(
-                "let mut {nome}: {t} = {}.clone().unwrap();\n",
+                "let mut {rust}: {t} = {}.clone().unwrap();\n",
                 alias_opcional(nome)
             ));
         } else {
             indent(out, depth);
-            out.push_str(&format!("let {nome}: {t} = {nome}.clone().unwrap();\n"));
+            out.push_str(&format!("let {rust}: {t} = {rust}.clone().unwrap();\n"));
         }
     }
 
@@ -1076,13 +2177,143 @@ fn emit_narrowed_block(out: &mut String, then: &TypedThen, depth: usize, ctx: Ct
 
     // Write-back, na ordem inversa da abertura: o alias mais interno é o
     // último aberto, e escrever de dentro para fora mantém cada `*alias`
-    // ainda em escopo.
-    for nome in then.narrowed.iter().rev() {
-        if assigns_to_name(&then.block, nome) && narrowed_base_type(&then.condition, nome).is_some()
+    // ainda em escopo. O ramo que sempre retorna não volta aqui: o
+    // write-back seria código inalcançável (e o opcional, uma cópia local
+    // que some com a função).
+    let volta = !termina_em_retorno(&then.block);
+    for nome in then.narrowed.iter().rev().filter(|_| volta) {
+        if muda_no_ramo(&then.block, nome) && narrowed_base_type(&then.condition, nome).is_some()
         {
             indent(out, depth);
-            out.push_str(&format!("*{} = Some({nome});\n", alias_opcional(nome)));
+            out.push_str(&format!("*{} = Some({});\n", alias_opcional(nome), ident(nome)));
         }
+    }
+}
+
+/// A condição de um `if`/`elseif`, com o estreitamento que atravessa o
+/// `and` (T68): em `x ~= nil and x > 0` o checker tipou o `x` da direita
+/// como o tipo base, mas em Rust ele ainda é o `Option`. O lado direito
+/// ganha a mesma ligação do ramo ([`emit_narrowed_block`]), num bloco:
+///
+/// ```ignore
+/// if (x.is_some()) && ({ let x: i64 = x.clone().unwrap(); x > 0 }) {
+/// ```
+///
+/// O `unwrap` não falha: o `&&` só avalia a direita depois de o teste da
+/// esquerda dar `true`. `ligados` são os nomes que um bloco de fora já
+/// desembrulhou. Sem estreitamento, a saída é a de sempre.
+///
+/// `p ~= nil and f(p)` com `p` composto (T186) empresta `&mut p`, como em
+/// qualquer chamada: a ligação é a do ramo que muda, com o alias e a volta
+/// antes de o bloco devolver o resultado.
+fn emit_condicao(exp: &TypedExp, estreitados: &[String], ligados: &[String], ctx: Ctx) -> String {
+    let TypedExpKind::Binop { op: BinOp::And, lhs, rhs } = &exp.kind else {
+        return emit_delimited_exp(exp, ctx);
+    };
+    let operando = |e: &TypedExp, ligados: &[String]| match &e.kind {
+        TypedExpKind::Binop { op: BinOp::And, .. } => format!("({})", emit_condicao(e, estreitados, ligados, ctx)),
+        _ => emit_exp(e, ctx),
+    };
+    let esquerda = operando(lhs, ligados);
+    let mut lidos = std::collections::HashSet::new();
+    collect_referenced_names_exp(rhs, &mut lidos);
+    let novos: Vec<(String, Type)> = testados_na_cadeia(lhs)
+        .into_iter()
+        .filter(|(nome, _)| estreitados.contains(nome) && !ligados.contains(nome) && lidos.contains(nome))
+        .collect();
+    if novos.is_empty() {
+        return format!("{esquerda} && {}", operando(rhs, ligados));
+    }
+    let mut todos = ligados.to_vec();
+    let mut bloco = String::from("{ ");
+    let mut volta = String::new();
+    for (nome, base) in &novos {
+        let (rust, t) = (ident(nome), rust_type_name(base, &ctx.qual));
+        if passa_como_composto_na_exp(rhs, nome) {
+            let alias = alias_opcional(nome);
+            bloco.push_str(&format!("let {alias}: &mut Option<{t}> = &mut {rust}; let mut {rust}: {t} = {alias}.clone().unwrap(); "));
+            volta.push_str(&format!("*{alias} = Some({rust}); "));
+        } else {
+            bloco.push_str(&format!("let {rust}: {t} = {rust}.clone().unwrap(); "));
+        }
+        todos.push(nome.clone());
+    }
+    let direita = emit_condicao(rhs, estreitados, &todos, ctx);
+    if volta.is_empty() {
+        bloco.push_str(&format!("{direita} }}"));
+    } else {
+        bloco.push_str(&format!("let titan_vale: bool = {direita}; {volta}titan_vale }}"));
+    }
+    format!("{esquerda} && ({bloco})")
+}
+
+/// Os nomes que um `x ~= nil` (ou `nil ~= x`) testa na cadeia de `and` de
+/// `exp`, com o tipo base.
+fn testados_na_cadeia(exp: &TypedExp) -> Vec<(String, Type)> {
+    match &exp.kind {
+        TypedExpKind::Binop { op: BinOp::And, lhs, rhs } => {
+            let mut nomes = testados_na_cadeia(lhs);
+            nomes.extend(testados_na_cadeia(rhs));
+            nomes
+        }
+        TypedExpKind::Binop { op: BinOp::Ne, lhs, rhs } => {
+            let var = match (&lhs.ty, &rhs.ty) {
+                (Type::Option { .. }, Type::Nil) => lhs,
+                (Type::Nil, Type::Option { .. }) => rhs,
+                _ => return Vec::new(),
+            };
+            match (&var.kind, &var.ty) {
+                (TypedExpKind::Var(nome), Type::Option { base }) => vec![(nome.clone(), base.as_ref().clone())],
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// O ramo estreitado muda o nome: atribui a ele, escreve num campo ou
+/// elemento dele, ou o empresta como `&mut`. Escrever num campo conta porque
+/// a ligação do ramo é uma cópia: sem a volta, a escrita se perderia (T186).
+fn muda_no_ramo(bloco: &TypedStat, nome: &str) -> bool {
+    assigns_to_name(bloco, nome)
+        || escreve_atraves_no_stat(bloco, nome)
+        || passa_como_composto_no_stat(bloco, nome)
+}
+
+/// Algum `if` do corpo estreita o parâmetro `nome` e o muda, no ramo ou na
+/// própria condição: ele sai `mut` na assinatura. Um `local` de mesmo nome
+/// é outra variável, dali até o fim do bloco.
+fn muda_estreitado(stat: &TypedStat, nome: &str) -> bool {
+    match stat {
+        TypedStat::Block { stats, .. } => {
+            for s in stats {
+                let sombreia = match s {
+                    TypedStat::Decl { name, .. } => name == nome,
+                    TypedStat::DeclMulti { targets, .. } => targets.iter().any(|a| a.name == nome),
+                    _ => false,
+                };
+                if sombreia {
+                    return false;
+                }
+                if muda_estreitado(s, nome) {
+                    return true;
+                }
+            }
+            false
+        }
+        TypedStat::If { thens, elsestat, .. } => {
+            thens.iter().any(|t| {
+                t.narrowed.iter().any(|n| n == nome)
+                    && (muda_no_ramo(&t.block, nome) || passa_como_composto_na_exp(&t.condition, nome))
+                    || muda_estreitado(&t.block, nome)
+            }) || elsestat.as_ref().is_some_and(|e| muda_estreitado(e, nome))
+        }
+        TypedStat::While { block, .. }
+        | TypedStat::Repeat { block, .. }
+        | TypedStat::For { block, .. }
+        | TypedStat::ForIn { block, .. } => muda_estreitado(block, nome),
+        TypedStat::Match { arms, .. } => arms.iter().any(|arm| muda_estreitado(&arm.body, nome)),
+        _ => false,
     }
 }
 
@@ -1129,9 +2360,8 @@ fn narrowed_base_type(condition: &TypedExp, nome: &str) -> Option<Type> {
 /// `a, x = ...`) — o caso que obriga o write-back de
 /// [`emit_narrowed_block`].
 ///
-/// Escrever *através* do nome (`x[1] = 9`, `x.campo = 9`) não conta: ali o
-/// alvo é o composto que o nome já aponta, e a variável externa em si não
-/// muda. Um `local x` novo dentro do ramo também não conta — é outra
+/// Escrever *através* do nome (`x[1] = 9`, `x.campo = 9`) é a pergunta de
+/// [`escreve_atraves_no_stat`]. Um `local x` novo dentro do ramo também não conta — é outra
 /// variável, que o próprio Rust sombreia.
 fn assigns_to_name(stat: &TypedStat, nome: &str) -> bool {
     fn lvalue_e_o_nome(target: &TypedLValue, nome: &str) -> bool {
@@ -1168,6 +2398,18 @@ fn assigns_to_name(stat: &TypedStat, nome: &str) -> bool {
 }
 
 fn emit_stat(out: &mut String, stat: &TypedStat, depth: usize, ctx: Ctx) {
+    // T126: num statement que chama quem usa o estado, as leituras de
+    // variável de módulo são cópias. Os statements dos blocos internos
+    // decidem por si, e a decisão de fora volta ao fim.
+    let com_estado = crate::efeitos::chamadas_diretas(stat)
+        .into_iter()
+        .any(|c| ctx.efeitos_da_chamada(c).0.estado);
+    let anterior = ctx.copia_estado.replace(com_estado);
+    emit_stat_cru(out, stat, depth, ctx);
+    ctx.copia_estado.set(anterior);
+}
+
+fn emit_stat_cru(out: &mut String, stat: &TypedStat, depth: usize, ctx: Ctx) {
     match stat {
         TypedStat::Block { .. } => {
             indent(out, depth);
@@ -1259,6 +2501,7 @@ fn emit_stat(out: &mut String, stat: &TypedStat, depth: usize, ctx: Ctx) {
         TypedStat::Return { exps, .. } => {
             indent(out, depth);
             out.push_str("return");
+            let mut valor = String::new();
             // Retorno múltiplo (T66): N>1 valores viram **uma** tupla Rust,
             // o par da tupla que `rust_rettype_name` pôs na assinatura. Cada
             // componente passa por `emit_slot_value` com o **seu** tipo, do
@@ -1269,19 +2512,23 @@ fn emit_stat(out: &mut String, stat: &TypedStat, depth: usize, ctx: Ctx) {
             // `return;` e `return x;`, nunca `(x,)`.
             match exps.as_slice() {
                 [] => {}
-                [value] => {
-                    out.push(' ');
-                    out.push_str(&emit_slot_value(&value.ty, value, ctx));
-                }
+                [value] => valor = emit_slot_value(&value.ty, value, ctx),
                 vários => {
                     let componentes: Vec<String> = vários
                         .iter()
                         .map(|value| emit_slot_value(&value.ty, value, ctx))
                         .collect();
-                    out.push_str(" (");
-                    out.push_str(&componentes.join(", "));
-                    out.push(')');
+                    valor = format!("({})", componentes.join(", "));
                 }
+            }
+            // T116: numa função falível o valor vai dentro de `Ok(..)`.
+            if ctx.funcao.efeitos.falivel {
+                out.push_str(" Ok(");
+                out.push_str(if valor.is_empty() { "()" } else { &valor });
+                out.push(')');
+            } else if !valor.is_empty() {
+                out.push(' ');
+                out.push_str(&valor);
             }
             out.push_str(";\n");
         }
@@ -1293,7 +2540,7 @@ fn emit_stat(out: &mut String, stat: &TypedStat, depth: usize, ctx: Ctx) {
             let mut keyword = "if ";
             for then in thens {
                 out.push_str(keyword);
-                out.push_str(&emit_delimited_exp(&then.condition, ctx));
+                out.push_str(&emit_condicao(&then.condition, &then.narrowed, &[], ctx));
                 out.push_str(" {\n");
                 emit_narrowed_block(out, then, depth + 1, ctx);
                 indent(out, depth);
@@ -1469,7 +2716,15 @@ fn emit_stat(out: &mut String, stat: &TypedStat, depth: usize, ctx: Ctx) {
             block,
             ..
         } => {
-            let base = emit_exp(container, ctx);
+            // Sobre uma variável de módulo (T126), o laço percorre uma
+            // cópia: o corpo pode chamar quem usa o estado (e que o
+            // empréstimo do container travaria), e a cópia dá aos dois
+            // backends a mesma resposta se essa chamada mudar a variável.
+            let base = if raiz_e_modvar(container) {
+                format!("{}.clone()", emit_exp(container, ctx))
+            } else {
+                emit_exp(container, ctx)
+            };
             // Nome do laço que o corpo nunca **usa** não ganha ligação
             // nenhuma, e o iterador o descarta com `_` — `for k, v in m do`
             // que só olha `v` é escrita natural, e abrir um `let k` que
@@ -1564,6 +2819,11 @@ fn emit_stat(out: &mut String, stat: &TypedStat, depth: usize, ctx: Ctx) {
             indent(out, depth);
             out.push_str("match &");
             out.push_str(&emit_exp(exp, ctx));
+            // Sobre uma variável de módulo (T126), uma cópia: os braços podem
+            // chamar quem usa o estado, que o empréstimo travaria.
+            if raiz_e_modvar(exp) && !ctx.copia_estado.get() {
+                out.push_str(".clone()");
+            }
             out.push_str(" {\n");
             for arm in arms {
                 indent(out, depth + 1);
@@ -1608,13 +2868,14 @@ fn emit_forin_binding(
     indent(out, depth);
     let rust_ty = rust_type_name(ty, qual);
     // `let mut` quando o corpo **escreve** na variável (`for x in v do x = 0
-    // end`, atribuição a uma cópia — ADR 0024) ou quando a **passa a uma
-    // função que recebe composto**: todo parâmetro composto é `&mut T` (T30,
-    // decisão 4), e `f(&mut x)` sobre um `let` sem `mut` é `E0596`.
+    // end`, atribuição a uma cópia — ADR 0024) ou **através** dela (`x.campo
+    // = 0`), ou quando a **passa a uma função que recebe composto**: todo
+    // parâmetro composto é `&mut T` (T30, decisão 4), e `f(&mut x)` sobre um
+    // `let` sem `mut` é `E0596`.
     //
-    // Fora esses dois casos fica `let` puro — `mut` a mais faria o rustc
+    // Fora esses casos fica `let` puro — `mut` a mais faria o rustc
     // reclamar de `unused_mut`, e o critério da T69 é Rust sem warnings.
-    let bind = if assigns_to_name(block, name) || block.passa_como_composto(name) {
+    let bind = if assigns_to_name(block, name) || block.escreve_atraves_de(name) || block.passa_como_composto(name) {
         "let mut"
     } else {
         "let"
@@ -1807,19 +3068,10 @@ fn escreve_atraves_no_stat(stat: &TypedStat, nome: &str) -> bool {
     fn raiz_e_o_nome(target: &TypedLValue, nome: &str) -> bool {
         match target {
             // Atribuição ao nome inteiro não é escrita *através* dele.
-            TypedLValue::Name(_) => false,
+            TypedLValue::Name(_) | TypedLValue::ModVar(_) => false,
             TypedLValue::Index { base, .. } | TypedLValue::Field { base, .. } => {
-                raiz_de_exp(base) == Some(nome)
+                raiz_do_lugar(base) == Some(nome)
             }
-        }
-    }
-    fn raiz_de_exp(exp: &TypedExp) -> Option<&str> {
-        match &exp.kind {
-            TypedExpKind::Var(n) => Some(n.as_str()),
-            TypedExpKind::Index { base, .. } | TypedExpKind::Field { base, .. } => {
-                raiz_de_exp(base)
-            }
-            _ => None,
         }
     }
     fn no_stat(stat: &TypedStat, nome: &str) -> bool {
@@ -1932,7 +3184,7 @@ fn passa_como_composto_no_stat(stat: &TypedStat, nome: &str) -> bool {
     /// qualquer, e pode conter a chamada que empresta o nome.
     fn no_lvalue(target: &TypedLValue, nome: &str) -> bool {
         match target {
-            TypedLValue::Name(_) => false,
+            TypedLValue::Name(_) | TypedLValue::ModVar(_) => false,
             TypedLValue::Index { base, index } => {
                 passa_como_composto_na_exp(base, nome)
                     || passa_como_composto_na_exp(index, nome)
@@ -1951,27 +3203,30 @@ fn passa_como_composto_no_stat(stat: &TypedStat, nome: &str) -> bool {
     no_stat(stat, nome)
 }
 
+/// A variável na raiz de um lugar (`g`, `g.campo`, `g[1].campo`, e pela
+/// relação carregada, `g.rel.campo`).
+fn raiz_do_lugar(exp: &TypedExp) -> Option<&str> {
+    match &exp.kind {
+        TypedExpKind::Var(nome) => Some(nome),
+        TypedExpKind::Field { base, .. } | TypedExpKind::Index { base, .. } => raiz_do_lugar(base),
+        TypedExpKind::LeRelacao { exp, .. } => raiz_do_lugar(exp),
+        _ => None,
+    }
+}
+
 /// O lado-expressão de [`passa_como_composto_no_stat`]: encontra a chamada e
 /// pergunta de cada argumento se é o nome inteiro com tipo composto.
 fn passa_como_composto_na_exp(exp: &TypedExp, nome: &str) -> bool {
-    /// A raiz de uma cadeia de acessos: `c` em `c.dentro[2].x`. `None` para
-    /// o que não nasce de um nome (uma chamada, um literal), porque aí o
-    /// `&mut` recai sobre um temporário e não sobre ligação nenhuma.
-    fn raiz(exp: &TypedExp) -> Option<&str> {
-        match &exp.kind {
-            TypedExpKind::Var(n) => Some(n.as_str()),
-            TypedExpKind::Index { base, .. } | TypedExpKind::Field { base, .. } => raiz(base),
-            _ => None,
-        }
-    }
-    let arg_e_o_nome =
-        |a: &TypedExp| is_composite(&a.ty) && raiz(a) == Some(nome);
+    // `None` para o que não nasce de um nome (uma chamada, um literal),
+    // porque aí o `&mut` recai sobre um temporário e não sobre ligação
+    // nenhuma.
+    let arg_e_o_nome = |a: &TypedExp| is_composite(&a.ty) && raiz_do_lugar(a) == Some(nome);
     match &exp.kind {
         TypedExpKind::Call { callee, args } => {
             // O receptor de `df.soma(...)` é `Opaque` — composto — e sai
             // pela mesma máquina de lugares que um argumento (T42).
             let recv = match callee {
-                Callee::Method { recv, .. } => {
+                Callee::Method { recv, .. } | Callee::RecordMethod { recv, .. } => {
                     arg_e_o_nome(recv) || passa_como_composto_na_exp(recv, nome)
                 }
                 _ => false,
@@ -1980,9 +3235,13 @@ fn passa_como_composto_na_exp(exp: &TypedExp, nome: &str) -> bool {
                 .iter()
                 .any(|a| arg_e_o_nome(a) || passa_como_composto_na_exp(a, nome))
         }
-        TypedExpKind::Concat(parts) => {
+        TypedExpKind::Concat(parts)
+        | TypedExpKind::Rota { args: parts, .. }
+        | TypedExpKind::Tarefa { args: parts, .. }
+        | TypedExpKind::Formulario { args: parts, .. } => {
             parts.iter().any(|p| passa_como_composto_na_exp(p, nome))
         }
+        TypedExpKind::Traducao { valores, .. } => valores.iter().any(|(_, v)| passa_como_composto_na_exp(v, nome)),
         TypedExpKind::Binop { lhs, rhs, .. } => {
             passa_como_composto_na_exp(lhs, nome) || passa_como_composto_na_exp(rhs, nome)
         }
@@ -1991,6 +3250,22 @@ fn passa_como_composto_na_exp(exp: &TypedExp, nome: &str) -> bool {
             passa_como_composto_na_exp(base, nome) || passa_como_composto_na_exp(index, nome)
         }
         TypedExpKind::Field { base, .. } => passa_como_composto_na_exp(base, nome),
+        TypedExpKind::LeRelacao { exp, .. } => passa_como_composto_na_exp(exp, nome),
+        TypedExpKind::ConsultaDe { .. } => false,
+        TypedExpKind::PassoDeConsulta { base, passo } => {
+            passa_como_composto_na_exp(base, nome)
+                || passo.valores().iter().any(|v| passa_como_composto_na_exp(v, nome))
+        }
+        TypedExpKind::FimDeConsulta { base, fim } => {
+            passa_como_composto_na_exp(base, nome)
+                || fim.valores().iter().any(|v| passa_como_composto_na_exp(v, nome))
+        }
+        // `p:salvar()` muda o registro: a variável do `for` sai `mut`.
+        TypedExpKind::MetodoDeRegistro { alvo, metodo, .. } => {
+            (*metodo == crate::checker::MetodoDeRegistro::Salvar && raiz_do_lugar(alvo) == Some(nome))
+                || passa_como_composto_na_exp(alvo, nome)
+                || metodo.valores().iter().any(|v| passa_como_composto_na_exp(v, nome))
+        }
         TypedExpKind::ArrayLit(exps) => {
             exps.iter().any(|e| passa_como_composto_na_exp(e, nome))
         }
@@ -2014,10 +3289,15 @@ fn passa_como_composto_na_exp(exp: &TypedExp, nome: &str) -> bool {
                     .any(|arm| passa_como_composto_na_exp(&arm.body, nome))
         }
         TypedExpKind::Var(_)
+        | TypedExpKind::ModVar(_)
         | TypedExpKind::Nil
         | TypedExpKind::Bool(_)
         | TypedExpKind::Integer(_)
         | TypedExpKind::Float(_)
+        | TypedExpKind::Decimal(_)
+        | TypedExpKind::Data(_)
+        | TypedExpKind::DataHora(_)
+        | TypedExpKind::RelacaoVazia
         | TypedExpKind::String(_) => false,
     }
 }
@@ -2057,6 +3337,13 @@ fn emit_assign_to_lvalue_com_indice(
     match target {
         TypedLValue::Name(name) => {
             out.push_str(&ident(name));
+            out.push_str(" = ");
+            out.push_str(valor);
+            out.push_str(";\n");
+        }
+        // Variável de módulo inteira (T126): o campo do estado.
+        TypedLValue::ModVar(name) => {
+            out.push_str(&emit_modvar(name, ctx));
             out.push_str(" = ");
             out.push_str(valor);
             out.push_str(";\n");
@@ -2187,7 +3474,7 @@ fn emit_lugares_dos_alvos(
                 TypedExpKind::Index { base, index } => Some((base, index)),
                 _ => None,
             },
-            TypedLValue::Name(_) => None,
+            TypedLValue::Name(_) | TypedLValue::ModVar(_) => None,
         };
         let Some((base, index)) = indexado else {
             nomes.push(None);
@@ -2275,10 +3562,29 @@ fn emit_exp(exp: &TypedExp, ctx: Ctx) -> String {
         TypedExpKind::Bool(v) => v.to_string(),
         TypedExpKind::Integer(v) => v.to_string(),
         TypedExpKind::Float(v) => format_float_literal(*v),
+        // T146: mantissa e casas já conferidas pelo checker.
+        TypedExpKind::Decimal(texto) => {
+            let d = titan_runtime::Decimal::de_texto(texto)
+                .expect("o checker só deixa passar literal decimal válido");
+            format!("titan_runtime::Decimal::lit({}, {})", d.mantissa(), d.casas())
+        }
+        // T147: o literal já conferido pelo checker.
+        TypedExpKind::Data(dias) => format!("titan_runtime::Data::lit({dias})"),
+        TypedExpKind::DataHora(ms) => format!("titan_runtime::DataHora::lit({ms})"),
         TypedExpKind::String(v) => format_string_literal(v),
         TypedExpKind::Var(name) => ident(name),
+        TypedExpKind::ModVar(name) if ctx.copia_estado.get() && !e_copy(&exp.ty) => {
+            format!("{}.clone()", emit_modvar(name, ctx))
+        }
+        TypedExpKind::ModVar(name) => emit_modvar(name, ctx),
         TypedExpKind::Concat(exps) => emit_concat(exps, ctx),
-        TypedExpKind::Call { callee, args } => emit_call(callee, args, &exp.ty, ctx),
+        TypedExpKind::Rota { nome, args, caminho } => emit_rota(nome, args, caminho, ctx),
+        TypedExpKind::Tarefa { nome, args } => emit_tarefa(nome, args, ctx),
+        TypedExpKind::Traducao { chave, valores, celula } => emit_traducao(chave, valores, celula, ctx),
+        TypedExpKind::Formulario { parte, campo, texto, args, celula } => {
+            emit_formulario(*parte, campo, texto, args, celula, ctx)
+        }
+        TypedExpKind::Call { callee, args } => emit_call(callee, args, exp, ctx),
         // `^` vira chamada de método (`.powf`), que já se delimita sozinha —
         // não precisa dos parênteses externos em nenhuma posição.
         TypedExpKind::Binop {
@@ -2292,6 +3598,17 @@ fn emit_exp(exp: &TypedExp, ctx: Ctx) -> String {
         TypedExpKind::Unop { op, exp: operand } => format!("({})", emit_unop(*op, operand, ctx)),
         TypedExpKind::Index { base, index } => emit_index(base, index, ctx),
         TypedExpKind::Field { base, name } => emit_field(base, name, ctx),
+        // `g.categoria` (T148): um lugar do tipo de lá, como `p.campo`; quem
+        // copia é a regra de clone ([`precisa_clone`]).
+        TypedExpKind::LeRelacao { exp, modelo, campo } => {
+            format!("(*{}.le({modelo:?}, {campo:?}))", emit_exp(exp, ctx))
+        }
+        TypedExpKind::RelacaoVazia => "titan_runtime::Relacao::nao_carregada()".to_string(),
+        // As consultas (T150): `codegen/banco.rs`.
+        TypedExpKind::ConsultaDe { modelo } => banco::emit_consulta_de(modelo, ctx),
+        TypedExpKind::PassoDeConsulta { base, passo } => banco::emit_passo(base, passo, ctx),
+        TypedExpKind::FimDeConsulta { base, fim } => banco::emit_fim(exp, base, fim, ctx),
+        TypedExpKind::MetodoDeRegistro { alvo, metodo, .. } => banco::emit_metodo(alvo, metodo, ctx),
         TypedExpKind::ArrayLit(elems) => emit_array_lit(elems, ctx),
         TypedExpKind::RecordLit { type_name, fields } => emit_record_lit(type_name, fields, ctx),
         TypedExpKind::MapLit(entries) => emit_map_lit(entries, ctx),
@@ -2359,6 +3676,11 @@ fn emit_owned_string(exp: &TypedExp, ctx: Ctx) -> String {
     match &exp.kind {
         TypedExpKind::String(_) => format!("{}.to_string()", emit_exp(exp, ctx)),
         TypedExpKind::Var(_) => format!("{}.clone()", emit_exp(exp, ctx)),
+        TypedExpKind::ModVar(nome) => format!("{}.clone()", emit_modvar(nome, ctx)),
+        // `p.nome` (T130): o record continua dono do campo — `local s =
+        // p.nome` ou `{nome = p.nome}` copiam, como em `Var`. Sem o clone, o
+        // Rust movia o campo para fora (de um parâmetro `&mut`, nem compila).
+        TypedExpKind::Field { .. } => format!("{}.clone()", emit_exp(exp, ctx)),
         _ => emit_delimited_exp(exp, ctx),
     }
 }
@@ -2374,7 +3696,11 @@ fn emit_owned_string(exp: &TypedExp, ctx: Ctx) -> String {
 fn precisa_clone(exp: &TypedExp) -> bool {
     matches!(
         &exp.kind,
-        TypedExpKind::Var(_) | TypedExpKind::Index { .. } | TypedExpKind::Field { .. }
+        TypedExpKind::Var(_)
+            | TypedExpKind::ModVar(_)
+            | TypedExpKind::Index { .. }
+            | TypedExpKind::Field { .. }
+            | TypedExpKind::LeRelacao { .. }
     )
 }
 
@@ -2383,12 +3709,46 @@ fn precisa_clone(exp: &TypedExp) -> bool {
 /// [`precisa_clone`] quando é composto, e delega para [`emit_delimited_exp`]
 /// no resto (primitivas não-`string` nunca precisam de clone).
 fn emit_slot_value(slot_ty: &Type, value: &TypedExp, ctx: Ctx) -> String {
+    // Variável de módulo (T126): o estado é emprestado, nunca movido — todo
+    // valor que não é `Copy` sai clonado (inclusive `T?` de composto, que a
+    // regra das locais deixa mover).
+    if let TypedExpKind::ModVar(nome) = &value.kind
+        && !e_copy(slot_ty)
+    {
+        return format!("{}.clone()", emit_modvar(nome, ctx));
+    }
     if *slot_ty == Type::String {
         emit_owned_string(value, ctx)
-    } else if valor_com_buffer_proprio(slot_ty) && precisa_clone(value) {
+    } else if (valor_com_buffer_proprio(slot_ty) || opcional_com_buffer(slot_ty))
+        && precisa_clone(value)
+    {
         format!("{}.clone()", emit_exp(value, ctx))
     } else {
         emit_delimited_exp(value, ctx)
+    }
+}
+
+/// `T?` cujo `T` tem buffer próprio (`string?`, `Enum?`, `Rec?`, ...): o
+/// mesmo caso de [`valor_com_buffer_proprio`] (T133). Lido de um lugar que
+/// continua vivo — `local e? = filtro.etiqueta`, `local b? = a` —, o valor
+/// sai clonado; sem isso o Rust movia o campo para fora de um parâmetro
+/// `&mut` (E0507) ou a variável de origem (E0382).
+fn opcional_com_buffer(ty: &Type) -> bool {
+    matches!(ty, Type::Option { base } if !e_copy(base))
+}
+
+/// Tipos `Copy` no Rust gerado: os escalares e o opcional deles.
+fn e_copy(ty: &Type) -> bool {
+    match ty {
+        Type::Integer
+        | Type::Float
+        | Type::Decimal
+        | Type::Data
+        | Type::DataHora
+        | Type::Boolean
+        | Type::Nil => true,
+        Type::Option { base } => e_copy(base),
+        _ => false,
     }
 }
 
@@ -2432,7 +3792,7 @@ fn is_composite(ty: &Type) -> bool {
 /// duplicaria a referência.
 fn borrow_composite(exp: &TypedExp, ctx: Ctx) -> String {
     match &exp.kind {
-        TypedExpKind::Var(name) if ctx.e_parametro_composto(name) => name.clone(),
+        TypedExpKind::Var(name) if ctx.e_parametro_composto(name) => ident(name),
         _ => format!("&{}", emit_exp(exp, ctx)),
     }
 }
@@ -2460,7 +3820,7 @@ fn emit_place_mut(exp: &TypedExp, ctx: Ctx) -> String {
         // array_get(xs, 2))` falha com "borrowed as mutable" mesmo sendo
         // semanticamente sequencial; `array_set(xs, 1, array_get(xs, 2))`
         // não tem esse problema).
-        return name.clone();
+        return ident(name);
     }
     format!("&mut {}", emit_place_expr(exp, ctx))
 }
@@ -2482,15 +3842,24 @@ fn emit_place_expr(exp: &TypedExp, ctx: Ctx) -> String {
         // maior que `*` prefixo em Rust) — o mesmo bug corrigido no braço
         // `Index` logo abaixo, só que aqui é alcançável mesmo sem `Index`
         // na cadeia (`f(xs: {Ponto})` com `xs.x = 9` no corpo).
-        TypedExpKind::Var(name) if ctx.e_parametro_composto(name) => format!("(*{name})"),
-        // Local dona (array/map/record): o próprio nome já é o lugar.
+        TypedExpKind::Var(name) if ctx.e_parametro_composto(name) => format!("(*{})", ident(name)),
+        // Local dona (array/map/record): o próprio nome já é o lugar. A
+        // variável de módulo (T126) também — o campo do estado, sem a cópia
+        // das leituras.
         TypedExpKind::Var(_) => emit_exp(exp, ctx),
+        TypedExpKind::ModVar(nome) => emit_modvar(nome, ctx),
         // `p.campo` onde `campo` é composto: o lugar de `base` seguido do
         // acesso — nunca via `emit_place_mut(base)` (que já embutiria um
         // `&mut` no meio da cadeia).
         TypedExpKind::Field { base, name } => {
             format!("{}.{}", emit_place_expr(base, ctx), ident(name))
         }
+        // A relação (T148) como lugar: o valor carregado, emprestado para
+        // escrita; aborta como a leitura se a consulta não o trouxe.
+        TypedExpKind::LeRelacao { exp, modelo, campo } => format!(
+            "(*{}.le_mut({modelo:?}, {campo:?}))",
+            emit_place_expr(exp, ctx)
+        ),
         // `v[i]` onde o elemento é composto: troca para a variante `_mut`
         // do runtime, que devolve `&mut T` de verdade em vez do valor
         // clonado de `array_get`/`map_get` — a chamada em si já é uma
@@ -2519,9 +3888,15 @@ fn emit_place_expr(exp: &TypedExp, ctx: Ctx) -> String {
             };
             format!("(*{call})")
         }
-        other => unreachable!(
-            "checker só produz composto endereçável a partir de Var/Field/Index, encontrado {other:?}"
-        ),
+        // Composto que não é lugar — o resultado de uma chamada, um literal,
+        // um `match` (`dobra(mk())`, `Produto.novo(1).total()`). Até a T115
+        // isto era um `unreachable!`, alcançável por programa válido: o
+        // `titanc` caía em panic. Em Rust, `&mut (expr)` empresta um
+        // temporário que vive até o fim do comando, que é tudo que uma
+        // chamada precisa; uma escrita através dele se perde junto com o
+        // temporário, como se perderia em qualquer linguagem com semântica
+        // de valor.
+        _ => format!("({})", emit_exp(exp, ctx)),
     }
 }
 
@@ -2568,7 +3943,31 @@ fn emit_binop(op: BinOp, lhs: &TypedExp, rhs: &TypedExp, result_ty: &Type, ctx: 
     match op {
         BinOp::IDiv => return emit_idiv(lhs, rhs, result_ty, ctx),
         BinOp::Shl | BinOp::Shr => return emit_shift(op, lhs, rhs, ctx),
+        // `%` inteiro: o `%` do Rust dá `panic!` com divisor zero e em
+        // `i64::MIN % -1`; o runtime dá a mensagem em português (T124). O
+        // `%` de float segue cru (dá NaN, como no Lua).
+        BinOp::Mod if *result_ty == Type::Integer => {
+            return format!(
+                "titan_runtime::imod({}, {})",
+                emit_delimited_exp(lhs, ctx),
+                emit_delimited_exp(rhs, ctx)
+            );
+        }
         _ => {}
+    }
+    // `decimal` (T146): as contas são do runtime, que aborta no estouro.
+    if *result_ty == Type::Decimal {
+        let funcao = match op {
+            BinOp::Add => "soma",
+            BinOp::Sub => "subtrai",
+            BinOp::Mul => "multiplica",
+            outro => unreachable!("o checker só deixa + - * dar decimal, recebeu {outro:?}"),
+        };
+        return format!(
+            "titan_runtime::decimal::{funcao}({}, {})",
+            emit_decimal_operand(lhs, ctx),
+            emit_decimal_operand(rhs, ctx)
+        );
     }
     let symbol = binop_symbol(op);
     match op {
@@ -2612,12 +4011,14 @@ fn emit_binop(op: BinOp, lhs: &TypedExp, rhs: &TypedExp, result_ty: &Type, ctx: 
 /// ele mantém o resto não-negativo em vez de arredondar para baixo
 /// (`(-7).div_euclid(-2)` é 4, e `-7 // -2` no Titan é 3).
 ///
-/// Para float o piso é `.floor()` sobre a divisão comum, como em
-/// `coder.lua:1750-1767`.
+/// Para float o piso é `f64::floor` sobre a divisão comum, como em
+/// `coder.lua:1750-1767`. Na forma de função, e não de método: com dois
+/// literais (`7.5 // 2.0`) o `(7.5 / 2.0).floor()` não compila (E0689, tipo
+/// numérico ambíguo) — bug achado pelo oráculo do alvo JS (T121).
 fn emit_idiv(lhs: &TypedExp, rhs: &TypedExp, result_ty: &Type, ctx: Ctx) -> String {
     if *result_ty == Type::Float {
         return format!(
-            "({} / {}).floor()",
+            "f64::floor({} / {})",
             emit_numeric_operand(lhs, result_ty, ctx),
             emit_numeric_operand(rhs, result_ty, ctx)
         );
@@ -2663,6 +4064,15 @@ fn emit_comparison(symbol: &str, lhs: &TypedExp, rhs: &TypedExp, ctx: Ctx) -> St
     // outro lado é `nil`, então basta olhar de que lado está o opcional.
     if let Some(rendered) = emit_presence_test(symbol, lhs, rhs, ctx) {
         return rendered;
+    }
+    // `decimal` (T146): a ordem e a igualdade pelo valor, com o integer do
+    // outro lado promovido.
+    if lhs.ty == Type::Decimal || rhs.ty == Type::Decimal {
+        return format!(
+            "{} {symbol} {}",
+            emit_decimal_operand(lhs, ctx),
+            emit_decimal_operand(rhs, ctx)
+        );
     }
     if matches!(lhs.ty, Type::Integer | Type::Float) {
         // Mesma regra de `numeric_result`: qualquer Float promove os dois
@@ -2714,6 +4124,16 @@ fn emit_presence_test(symbol: &str, lhs: &TypedExp, rhs: &TypedExp, ctx: Ctx) ->
     Some(format!("{}.{metodo}()", emit_exp(opcional, ctx)))
 }
 
+/// Operando de uma conta ou comparação com `decimal` (T146): o integer
+/// vira decimal, exato.
+fn emit_decimal_operand(exp: &TypedExp, ctx: Ctx) -> String {
+    if exp.ty == Type::Integer {
+        format!("titan_runtime::Decimal::de_inteiro({})", emit_delimited_exp(exp, ctx))
+    } else {
+        emit_delimited_exp(exp, ctx)
+    }
+}
+
 /// Operando numérico já validado pelo checker: `Integer` em posição cujo
 /// resultado é `Float` ganha `(x as f64)` (PRD T14).
 fn emit_numeric_operand(exp: &TypedExp, result_ty: &Type, ctx: Ctx) -> String {
@@ -2743,6 +4163,10 @@ fn emit_pow(lhs: &TypedExp, rhs: &TypedExp, ctx: Ctx) -> String {
 /// `check_unop` já rejeitou `#` sobre `map`/`record` com erro claro.
 fn emit_unop(op: UnOp, operand: &TypedExp, ctx: Ctx) -> String {
     match op {
+        UnOp::Neg if operand.ty == Type::Decimal => format!(
+            "titan_runtime::decimal::negativo({})",
+            emit_delimited_exp(operand, ctx)
+        ),
         UnOp::Neg => format!("-{}", emit_exp(operand, ctx)),
         UnOp::Not => format!("!{}", emit_exp(operand, ctx)),
         // `~` unário do Titan é bitwise NOT, e o `!` do Rust é o mesmo
@@ -2753,6 +4177,13 @@ fn emit_unop(op: UnOp, operand: &TypedExp, ctx: Ctx) -> String {
             Type::Array { .. } => {
                 format!(
                     "titan_runtime::array_len({})",
+                    borrow_composite(operand, ctx)
+                )
+            }
+            // `#m` (T118): o número de entradas.
+            Type::Map { .. } => {
+                format!(
+                    "titan_runtime::map_len({})",
                     borrow_composite(operand, ctx)
                 )
             }
@@ -2781,6 +4212,14 @@ fn emit_cast(kind: CastKind, inner: &TypedExp, target: &Type, ctx: Ctx) -> Strin
     match kind {
         CastKind::IntToFloat => format!("{} as f64", emit_exp(inner, ctx)),
         CastKind::FloatToInt => format!("{} as i64", emit_exp(inner, ctx)),
+        CastKind::IntToDecimal => format!(
+            "titan_runtime::Decimal::de_inteiro({})",
+            emit_delimited_exp(inner, ctx)
+        ),
+        CastKind::DecimalToFloat => format!(
+            "titan_runtime::Decimal::para_float(&{})",
+            emit_exp(inner, ctx)
+        ),
         CastKind::ToValue => emit_to_value(&inner.ty, inner, ctx),
         CastKind::FromValue => emit_from_value(target, inner, ctx),
     }
@@ -2969,6 +4408,187 @@ fn format_string_literal(v: &str) -> String {
 /// devolvido aqui é o `String` **cru** que o `concat` produz (sem `&` — quem
 /// precisar emprestá-lo usa [`borrow_runtime_str`], que sabe envolver
 /// qualquer expressão, inclusive esta).
+/// `rota("nome", args)` (T158): o caminho que o driver preencheu, com cada
+/// argumento codificado como segmento de URL. Sem argumentos, o texto.
+fn emit_rota(nome: &str, args: &[TypedExp], caminho: &crate::checker::CaminhoDaRota, ctx: Ctx) -> String {
+    use crate::checker::ParteDaRota;
+    let partes = caminho
+        .get()
+        .unwrap_or_else(|| panic!("o caminho da rota '{nome}' não foi conferido pelo driver"));
+    if args.is_empty() {
+        let texto: String = partes
+            .iter()
+            .map(|p| match p {
+                ParteDaRota::Texto(t) => t.as_str(),
+                ParteDaRota::Arg(_) => "",
+            })
+            .collect();
+        return format!("String::from({})", format_string_literal(&texto));
+    }
+    let mut formato = String::new();
+    let mut valores = Vec::new();
+    for p in partes {
+        formato.push_str("{}");
+        valores.push(match p {
+            ParteDaRota::Texto(t) => format_string_literal(t),
+            ParteDaRota::Arg(i) => format!("titan_runtime::html::segmento(&{})", emit_exp(&args[*i], ctx)),
+        });
+    }
+    format!("format!({formato:?}, {})", valores.join(", "))
+}
+
+/// `t("chave", {nome = x})` (T184): os valores, uma vez cada, e a mensagem do
+/// idioma de agora, montada com eles.
+fn emit_traducao(
+    chave: &str,
+    valores: &[(String, TypedExp)],
+    celula: &crate::checker::CelulaDaTraducao,
+    ctx: Ctx,
+) -> String {
+    use crate::traducoes::{Mensagem, Parte};
+    let por_idioma = celula
+        .get()
+        .unwrap_or_else(|| panic!("a mensagem '{chave}' não foi conferida pelo driver"));
+    let plural = por_idioma[0].1.plural();
+    let mut blocos = String::new();
+    for (i, (nome, valor)) in valores.iter().enumerate() {
+        if plural && nome == "n" {
+            blocos.push_str(&format!("let titan_n: i64 = {}; ", emit_exp(valor, ctx)));
+            blocos.push_str(&format!("let titan_t{i}: String = titan_n.to_string(); "));
+        } else if valor.ty == Type::String {
+            blocos.push_str(&format!("let titan_t{i}: String = {}; ", emit_owned_string(valor, ctx)));
+        } else {
+            blocos.push_str(&format!("let titan_t{i}: String = ({}).to_string(); ", emit_exp(valor, ctx)));
+        }
+    }
+    let texto = |partes: &[Parte]| -> String {
+        let ps: Vec<String> = partes
+            .iter()
+            .map(|p| match p {
+                Parte::Texto(t) => format_string_literal(t),
+                Parte::Valor(n) => {
+                    let i = valores.iter().position(|(v, _)| v == n).expect("o driver conferiu os valores");
+                    format!("titan_t{i}.as_str()")
+                }
+            })
+            .collect();
+        match ps.as_slice() {
+            [] => "String::new()".to_string(),
+            [um] => format!("String::from({um})"),
+            _ => format!("[{}].concat()", ps.join(", ")),
+        }
+    };
+    let mensagem = |m: &Mensagem| match m {
+        Mensagem::Simples(p) => texto(p),
+        Mensagem::Plural { zero, um, outros } => {
+            let zero = zero.as_ref().map(|z| format!("0 => {}, ", texto(z))).unwrap_or_default();
+            format!("match titan_n {{ {zero}1 => {}, _ => {} }}", texto(um), texto(outros))
+        }
+    };
+    let corpo = match por_idioma.as_slice() {
+        [(_, so)] => mensagem(so),
+        [(_, base), outros @ ..] => {
+            let bracos: String = outros.iter().map(|(i, m)| format!("{i:?} => {}, ", mensagem(m))).collect();
+            format!("match crate::titan_idioma() {{ {bracos}_ => {} }}", mensagem(base))
+        }
+        [] => unreachable!("o pt-BR está sempre lá"),
+    };
+    if blocos.is_empty() { corpo } else { format!("{{ {blocos}{corpo} }}") }
+}
+
+/// O idioma de agora (T184), perguntado pelo `t(...)` e pelo `formata`: o da
+/// requisição, num servidor; fora dele, o pt-BR.
+fn emit_idioma(out: &mut String, servidor: bool, idiomas: &[String]) {
+    if out.contains("crate::titan_idioma()") {
+        let corpo = if servidor { "titan_web::idioma::atual()" } else { "\"pt-BR\"" };
+        out.push_str(&format!(
+            "\n/// O idioma de agora (T184).\npub fn titan_idioma() -> &'static str {{\n{INDENT}{corpo}\n}}\n"
+        ));
+    }
+    if out.contains("crate::TITAN_IDIOMAS") {
+        out.push_str(&format!("\n/// Os idiomas de `traducoes/` (T184).\npub static TITAN_IDIOMAS: &[&str] = &{idiomas:?};\n"));
+    }
+}
+
+/// `tarefa("nome", args)` (T178): os argumentos numa lista JSON, na fila.
+fn emit_tarefa(nome: &str, args: &[TypedExp], ctx: Ctx) -> String {
+    let argumentos = if args.is_empty() {
+        "\"[]\".to_string()".to_string()
+    } else {
+        let valores: Vec<String> = args
+            .iter()
+            .map(|a| match &a.ty {
+                // O `None` sozinho não diz o tipo dele; em JSON, o `()` é o
+                // mesmo `null`.
+                Type::Nil => "&()".to_string(),
+                ty if is_composite(ty) => borrow_composite(a, ctx),
+                _ => format!("&{}", emit_exp(a, ctx)),
+            })
+            .collect();
+        format!("titan_json::codifica(&({},))", valores.join(", "))
+    };
+    format!("titan_tarefas::poe({}, {argumentos}).await?", format_string_literal(nome))
+}
+
+/// Uma parte de um `<form acao>` (T163). Num formulário GET, o que
+/// depende da sessão não existe (não há PRG): sai o mesmo que no navegador.
+/// Numa alteração, o `titan_web::formulario` do servidor.
+fn emit_formulario(
+    parte: crate::checker::ParteDoFormulario,
+    campo: &str,
+    texto: &str,
+    args: &[TypedExp],
+    celula: &crate::checker::CelulaDoFormulario,
+    ctx: Ctx,
+) -> String {
+    use crate::checker::ParteDoFormulario as P;
+    let r = celula
+        .get()
+        .unwrap_or_else(|| panic!("o formulário do campo '{campo}' não foi conferido pelo driver"));
+    let lit = |t: &str| format_string_literal(t);
+    let get = r.metodo == "GET";
+    let acao = || emit_exp(&args[0], ctx);
+    match parte {
+        P::Abre => format!("titan_web::formulario::abre({}, {}, {})", lit(&r.metodo), lit(&r.registro), r.envio),
+        P::Campo if get => format!("String::from({})", lit(&r.atributos)),
+        P::Campo => format!(
+            "titan_web::formulario::campo(&{}, {}, {}, {}, {}, {})",
+            acao(),
+            lit(campo),
+            lit(&r.atributos),
+            lit(&r.tipo),
+            lit(&r.escritos),
+            lit(texto)
+        ),
+        P::Valor if get => emit_exp(&args[1], ctx),
+        P::Valor => format!(
+            "titan_web::formulario::valor(&{}, {}, &{}, {})",
+            acao(),
+            lit(campo),
+            emit_exp(&args[1], ctx),
+            lit(&r.tipo)
+        ),
+        P::Reenvia if get => "false".to_string(),
+        P::Erro | P::Enviado if get => "String::new()".to_string(),
+        P::Marca if get => format!(
+            "String::from(if {} {{ {} }} else {{ \"\" }})",
+            emit_delimited_exp(&args[2], ctx),
+            lit(&format!(" {texto}"))
+        ),
+        P::Erro => format!("titan_web::formulario::erro(&{}, {}, {})", acao(), lit(campo), lit(texto)),
+        P::Reenvia => format!("titan_web::formulario::reenvia(&{}, {})", acao(), lit(campo)),
+        P::Enviado => format!("titan_web::formulario::enviado(&{}, {})", acao(), lit(campo)),
+        P::Marca => format!(
+            "titan_web::formulario::marca(&{}, {}, &{}, {}, {})",
+            acao(),
+            lit(campo),
+            emit_exp(&args[1], ctx),
+            emit_delimited_exp(&args[2], ctx),
+            lit(texto)
+        ),
+    }
+}
+
 fn emit_concat(exps: &[TypedExp], ctx: Ctx) -> String {
     let mut parts = exps.iter();
     let first = parts
@@ -2979,7 +4599,12 @@ fn emit_concat(exps: &[TypedExp], ctx: Ctx) -> String {
     // (`&{acc}`); a última iteração deixa o resultado sem `&`, pronto para
     // ser usado como slot (`let`/atribuição/`return`) ou por
     // [`borrow_runtime_str`], que sabe emprestar qualquer expressão.
-    let mut acc = borrow_runtime_str(first, ctx);
+    let operando = |e: &TypedExp| match e.ty {
+        // T190: só o `{x}` de um template.
+        Type::Option { .. } => format!("&titan_runtime::html::opcional(&{})", emit_exp(e, ctx)),
+        _ => borrow_runtime_str(e, ctx),
+    };
+    let mut acc = operando(first);
     let mut acc_is_raw = false;
     for e in parts {
         let lhs = if acc_is_raw {
@@ -2989,7 +4614,7 @@ fn emit_concat(exps: &[TypedExp], ctx: Ctx) -> String {
         };
         acc = format!(
             "titan_runtime::concat({lhs}, {})",
-            borrow_runtime_str(e, ctx)
+            operando(e)
         );
         acc_is_raw = true;
     }
@@ -3005,14 +4630,72 @@ fn emit_concat(exps: &[TypedExp], ctx: Ctx) -> String {
 /// verdade — nunca o valor clonado que `array_get` devolveria — faz a
 /// mutação de `f` alcançar `mat`). O resto segue a posição delimitada
 /// normal.
-fn emit_call(callee: &Callee, args: &[TypedExp], ret: &Type, ctx: Ctx) -> String {
+/// Uma chamada com os seus efeitos (T116): `.await` se quem é chamado é
+/// assíncrono — com `Box::pin` quando a chamada fecha um ciclo, que é o que
+/// o Rust exige de uma `async fn` recursiva —, e `?` se é falível. Sem
+/// efeito, a chamada sai exatamente como [`emit_call_cru`] a escreve.
+/// `chamada` é a expressão inteira: o tipo dela e a posição.
+fn emit_call(callee: &Callee, args: &[TypedExp], chamada: &TypedExp, ctx: Ctx) -> String {
+    let chamada = match callee {
+        Callee::Module { module, name } if module == crate::capabilities::TESTE && confere_no_lugar(name) => {
+            emit_teste(name, args, chamada.loc.line, ctx)
+        }
+        _ => emit_call_cru(callee, args, &chamada.ty, ctx),
+    };
+    let (efeitos, no_ciclo) = ctx.efeitos_da_chamada(callee);
+    let mut chamada = match (efeitos.assincrono, no_ciclo) {
+        (false, _) => chamada,
+        (true, false) => format!("{chamada}.await"),
+        (true, true) => format!("Box::pin({chamada}).await"),
+    };
+    if efeitos.falivel {
+        chamada.push('?');
+    }
+    chamada
+}
+
+/// O prefixo do nome dos módulos de `testes/` no programa (T188):
+/// `testes/gastos.titan` é o módulo `testes_gastos`, que pode testar o
+/// `gastos` do programa.
+pub const PREFIXO_DE_TESTE: &str = "testes_";
+
+/// O que, no `teste`, para o teste e diz onde: leva o lugar da chamada. As
+/// outras funções dele (T189) são chamadas como as de qualquer módulo.
+fn confere_no_lugar(funcao: &str) -> bool {
+    matches!(funcao, "igual" | "confere" | "contem" | "falha" | "campo")
+}
+
+/// Uma conferência da capability `teste` (T188), com o lugar dela no fonte na
+/// frente: `titan_teste::igual("testes/gastos.titan:12", &a, &b)`.
+fn emit_teste(name: &str, args: &[TypedExp], linha: usize, ctx: Ctx) -> String {
+    let local = format!("{}:{linha}", crate::grafo::arquivo_de_teste(ctx.qual.atual.as_deref().unwrap_or_default()));
+    let mut rendered: Vec<String> = args
+        .iter()
+        .map(|arg| match &arg.ty {
+            // A condição do `confere`: a mesma ABI de qualquer argumento.
+            Type::Boolean if name != "igual" => emit_args_by_titan_abi(std::slice::from_ref(arg), ctx).concat(),
+            Type::String => borrow_runtime_str(arg, ctx),
+            Type::Integer | Type::Float | Type::Decimal | Type::Data | Type::DataHora if name != "igual" => {
+                borrow_runtime_str(arg, ctx)
+            }
+            ty if is_composite(ty) => borrow_composite(arg, ctx),
+            _ => format!("&{}", emit_exp(arg, ctx)),
+        })
+        .collect();
+    if name == "confere" && rendered.len() == 1 {
+        rendered.push("\"\"".to_string());
+    }
+    format!("titan_teste::{name}({local:?}, {})", rendered.join(", "))
+}
+
+fn emit_call_cru(callee: &Callee, args: &[TypedExp], ret: &Type, ctx: Ctx) -> String {
     match callee {
         Callee::Direct(name) => {
             if let Some(builtin) = crate::builtins::lookup(name) {
-                let rendered_args = emit_args_by_param(args, builtin.params, ctx);
+                let rendered_args = emit_args_by_param(args, &(builtin.params)(), ctx);
                 return format!("{}({})", builtin.rust_path, rendered_args.join(", "));
             }
-            let rendered_args = emit_args_by_titan_abi(args, ctx);
+            let rendered_args = com_estado(emit_args_by_titan_abi(args, ctx), callee, ctx);
             format!("{}({})", mangle_fn_name(name), rendered_args.join(", "))
         }
         // `abs(-7)` com `abs` declarada por `foreign function` (T73). Três
@@ -3033,12 +4716,43 @@ fn emit_call(callee: &Callee, args: &[TypedExp], ret: &Type, ctx: Ctx) -> String
         // `data.read_csv(...)` (T39): chamada de função de módulo — sem
         // receptor, argumentos por posição contra a assinatura da
         // capability (mesma ABI por-parâmetro do builtin/função Titan).
+        // `json.codifica(x)` / `json.decodifica(s) as T` (T117): genéricas.
+        // `codifica` recebe o valor por referência compartilhada (o serde só
+        // lê); `decodifica` leva o tipo de destino, que o checker pôs no
+        // `ty` da chamada, como turbofish.
+        Callee::Module { module, name } if module == "json" => {
+            let [arg] = args else {
+                unreachable!("o checker só aceita json.* com um argumento")
+            };
+            if name == "codifica" {
+                let valor = if is_composite(&arg.ty) {
+                    borrow_composite(arg, ctx)
+                } else {
+                    format!("&{}", emit_exp(arg, ctx))
+                };
+                format!("titan_json::codifica({valor})")
+            } else {
+                format!(
+                    "titan_json::decodifica::<{}>({})",
+                    rust_type_name(ret, &ctx.qual),
+                    borrow_runtime_str(arg, ctx)
+                )
+            }
+        }
+        // T184: `idioma.atual()`, com o mesmo caminho do `t(...)`.
+        Callee::Module { module, name } if module == "idioma" && name == "atual" => {
+            "crate::titan_idioma().to_string()".to_string()
+        }
         Callee::Module { module, name } => match crate::capabilities::lookup_module(module) {
             Some(capability) => {
                 let function = capability
                     .find_function(name)
                     .expect("checker só produz Callee::Module para função existente na capability");
-                let rendered_args = emit_args_by_param(args, function.params, ctx);
+                let mut rendered_args = emit_args_by_param(args, function.params, ctx);
+                // T184: o `formata` escreve no idioma de agora.
+                if module == "formata" {
+                    rendered_args.insert(0, "crate::titan_idioma()".to_string());
+                }
                 format!("{}({})", function.rust_path, rendered_args.join(", "))
             }
             // `lexer.novo(7)` (T82): módulo de **usuário**, e não capability
@@ -3052,7 +4766,7 @@ fn emit_call(callee: &Callee, args: &[TypedExp], ret: &Type, ctx: Ctx) -> String
             // só o caminho, absoluto a partir da raiz para valer de dentro
             // de qualquer `mod`.
             None => {
-                let rendered_args = emit_args_by_titan_abi(args, ctx);
+                let rendered_args = com_estado(emit_args_by_titan_abi(args, ctx), callee, ctx);
                 format!(
                     "crate::{}::{}({})",
                     ident(module),
@@ -3084,6 +4798,56 @@ fn emit_call(callee: &Callee, args: &[TypedExp], ret: &Type, ctx: Ctx) -> String
             all_args.extend(rendered_args);
             format!("{}({})", method.rust_path, all_args.join(", "))
         }
+        // `p.total()` (T115): função associada do `impl` do record, com o
+        // receptor na frente, por `&mut` — a mesma ABI de um argumento
+        // composto de função Titan.
+        Callee::RecordMethod { recv, record, name } => {
+            let mut all_args = vec![emit_place_mut(recv, ctx)];
+            all_args.extend(emit_args_by_titan_abi(args, ctx));
+            let all_args = com_estado(all_args, callee, ctx);
+            format!(
+                "{}::{}({})",
+                ctx.qual.caminho(record),
+                mangle_fn_name(name),
+                all_args.join(", ")
+            )
+        }
+        // `Produto.novo(...)` (T115): função associada sem receptor.
+        Callee::Static { record, name } => format!(
+            "{}::{}({})",
+            ctx.qual.caminho(record),
+            mangle_fn_name(name),
+            com_estado(emit_args_by_titan_abi(args, ctx), callee, ctx).join(", ")
+        ),
+    }
+}
+
+/// T126: a chamada a quem usa o estado leva o `estado_titan` da função atual
+/// (que, por inferência, também o tem) como último argumento.
+fn com_estado(mut args: Vec<String>, callee: &Callee, ctx: Ctx) -> Vec<String> {
+    if ctx.efeitos_da_chamada(callee).0.estado {
+        args.push("estado_titan".to_string());
+    }
+    args
+}
+
+/// Uma variável de módulo (T126): o campo do estado do programa. No arquivo
+/// único o `Estado` é o próprio estado do módulo; no multi-módulo, um campo
+/// por módulo.
+fn emit_modvar(nome: &str, ctx: Ctx) -> String {
+    match &ctx.qual.atual {
+        Some(modulo) => format!("estado_titan.{}.{}", ident(modulo), ident(nome)),
+        None => format!("estado_titan.{}", ident(nome)),
+    }
+}
+
+/// `true` se a expressão é uma variável de módulo, ou um campo ou índice
+/// dela (T126).
+fn raiz_e_modvar(exp: &TypedExp) -> bool {
+    match &exp.kind {
+        TypedExpKind::ModVar(_) => true,
+        TypedExpKind::Index { base, .. } | TypedExpKind::Field { base, .. } => raiz_e_modvar(base),
+        _ => false,
     }
 }
 
@@ -3345,7 +5109,10 @@ fn emit_map_lit(entries: &[(TypedExp, TypedExp)], ctx: Ctx) -> String {
 /// `&x.to_string()` (decisão 4 da Fase 1); string usa [`emit_owned_string`]
 /// e empresta o resultado.
 fn borrow_runtime_str(exp: &TypedExp, ctx: Ctx) -> String {
-    if matches!(exp.ty, Type::Integer | Type::Float) {
+    if matches!(
+        exp.ty,
+        Type::Integer | Type::Float | Type::Decimal | Type::Data | Type::DataHora
+    ) {
         format!("&{}.to_string()", emit_exp(exp, ctx))
     } else {
         format!("&{}", emit_owned_string(exp, ctx))
@@ -3365,6 +5132,9 @@ fn rust_type_name(ty: &Type, qual: &Qualificacao) -> String {
         Type::Boolean => "bool".to_string(),
         Type::Integer => "i64".to_string(),
         Type::Float => "f64".to_string(),
+        Type::Decimal => "titan_runtime::Decimal".to_string(),
+        Type::Data => "titan_runtime::Data".to_string(),
+        Type::DataHora => "titan_runtime::DataHora".to_string(),
         Type::String => "String".to_string(),
         Type::Array { elem } => format!("Vec<{}>", rust_type_name(elem, qual)),
         Type::Map { keys, values } => {
@@ -3390,6 +5160,8 @@ fn rust_type_name(ty: &Type, qual: &Qualificacao) -> String {
         // composto dentro de opcional sai `Option<Vec<i64>>` e segue o ADR
         // 0006/0007 como qualquer outro composto.
         Type::Option { base } => format!("Option<{}>", rust_type_name(base, qual)),
+        // A relação de um modelo (T148).
+        Type::Relacao { base } => format!("titan_runtime::Relacao<{}>", rust_type_name(base, qual)),
         // `value` (T70) → o enum boxado do runtime. A T25 rejeitava o tipo no
         // checker justamente porque este braço não existia e o
         // `unreachable!` abaixo viraria panic.
@@ -3398,6 +5170,8 @@ fn rust_type_name(ty: &Type, qual: &Qualificacao) -> String {
         // qualificado que o checker já resolveu via `requalify_rettype`
         // (`titan_data::DataFrame`), nunca o `name` Titan cru.
         Type::Opaque { rust_path, .. } => rust_path.clone(),
+        // Uma consulta (T150), numa local.
+        Type::Consulta { .. } => "titan_db::Consulta".to_string(),
         other => unreachable!(
             "tipo '{other:?}' fora do subconjunto de codegen suportado — checker deveria ter rejeitado antes"
         ),
@@ -4659,12 +6433,117 @@ end"#;
     /// pela posição delimitada normal (`42`), não por `&42.to_string()`
     /// (que só é correto para os builtins de hoje, todos `&str`).
     #[test]
+    fn t130_campo_string_lido_para_um_slot_e_clonado() {
+        let rust = generate_source(
+            "record P\n    nome: string\nend\n\
+             function copia(p: P): P\n    local q: P = {nome = p.nome}\n    local s = p.nome\n    q.nome = s\n    return q\nend\n\
+             function main(args: {string}): integer\n    return 0\nend\n",
+        );
+        assert!(rust.contains("P { nome: p.nome.clone() }"), "{rust}");
+        assert!(rust.contains("let s: String = p.nome.clone();"), "{rust}");
+    }
+
+    #[test]
+    fn t133_opcional_com_buffer_lido_de_um_lugar_e_clonado() {
+        let rust = generate_source(
+            "enum Cor\n    Azul\nend\n\
+             record R\n    nome: string?\n    cor: Cor?\n    n: integer?\nend\n\
+             function f(r: R): integer\n    local a? = r.nome\n    local c? = r.cor\n    local b? = a\n    local k? = r.n\n    return 0\nend\n\
+             function main(args: {string}): integer\n    return 0\nend\n",
+        );
+        for trecho in [
+            "= r.nome.clone();",
+            "= r.cor.clone();",
+            "= a.clone();",
+        ] {
+            assert!(rust.contains(trecho), "faltou '{trecho}':\n{rust}");
+        }
+        // `integer?` é `Copy`: nada de clone.
+        assert!(rust.contains("= r.n;"), "{rust}");
+    }
+
+    #[test]
+    fn t137_rota_web_que_devolve_componente_desenha_dentro_da_protecao() {
+        let rust = generate_source(
+            "componente Pagina\n    prop n: integer\n    visao \"p.html\"\nend\n\
+             function titan_render_pagina(props: Pagina, titan_filhos: string): string\n    return \"\" .. props.n\nend\n\
+             function p(): Pagina\n    return {n = 1}\nend\n\
+             function q(n: integer): Pagina?\n    return nil\nend\n\
+             rotas web\n    get \"/p\" -> p\n    get \"/q/{n}\" -> q\nend\n",
+        );
+        for trecho in [
+            "titan_web::protegido(async move { { let mut v_titan = super::titan_p(); Ok::<_, titan_runtime::Erro>(super::titan_titan_render_pagina(&mut v_titan, String::new())) } }).await",
+            "titan_web::responde(&id_titan, resultado, |v: String| titan_web::pagina(&v, &crate::TITAN_CLIENTE))",
+            "v_titan.map(|mut p| super::titan_titan_render_pagina(&mut p, String::new()))",
+            "|v: Option<String>| match v { Some(h) => titan_web::pagina(&h, &crate::TITAN_CLIENTE), None => titan_web::nao_encontrado() }",
+        ] {
+            assert!(rust.contains(trecho), "faltou '{trecho}':\n{rust}");
+        }
+    }
+
+    #[test]
+    fn t139_tela_responde_props_ou_pagina_e_serve_o_cliente() {
+        let rust = generate_source(
+            "componente Pagina\n    prop n: integer\n    visao \"p.html\"\nend\n\
+             function titan_render_pagina(props: Pagina, titan_filhos: string): string\n    return \"\" .. props.n\nend\n\
+             function p(): Pagina\n    return {n = 1}\nend\n\
+             function q(n: integer): Pagina?\n    return nil\nend\n\
+             function s(): string\n    return \"s\"\nend\n\
+             rotas web\n    get \"/p\" -> p como tela\n    get \"/q/{n}\" -> q como tela\n    get \"/s\" -> s\nend\n",
+        );
+        for trecho in [
+            "let quer_props_titan = pedido.quer_props();",
+            "let h_titan = if quer_props_titan { None } else { Some(super::titan_titan_render_pagina(&mut v_titan, String::new())) }; (v_titan, h_titan)",
+            "|r| titan_web::tela(r, \"app.js\", \"Pagina\", &crate::TITAN_CLIENTE)",
+            "|r| titan_web::tela_opcional(r, \"app.js\", \"Pagina\", &crate::TITAN_CLIENTE)",
+            "if pedido.quer_props() {\n            return titan_web::navegacao_completa();",
+            "let rotas = titan_web::com_cliente(rotas, &crate::TITAN_CLIENTE);",
+        ] {
+            assert!(rust.contains(trecho), "faltou '{trecho}':\n{rust}");
+        }
+    }
+
+    #[test]
+    fn t130_programa_com_rotas_gera_o_servidor_e_nao_o_shim() {
+        let rust = generate_source(
+            "import web\n\
+             local n: integer = 0\n\
+             function conta(passo: integer?): integer\n    if passo ~= nil then\n        n = n + passo\n    end\n    return n\nend\n\
+             function pagina(nome: string, req: web.Requisicao): string\n    return nome .. req.metodo()\nend\n\
+             rotas api\n    post \"/conta\" -> conta\nend\n\
+             rotas web\n    get \"/p/{nome}\" -> pagina\nend\n",
+        );
+        for trecho in [
+            "mod titan_servidor {",
+            ".route(\"/conta\", titan_web::axum::routing::post(rota_0))",
+            ".route(\"/p/{nome}\", titan_web::axum::routing::get(rota_1))",
+            ".with_state(titan_web::compartilhar(crate::Estado::novo()))",
+            "let mut p_passo: Option<i64> = pedido.query(\"passo\", &mut erros);",
+            "titan_web::com_estado(&estado, async move |estado_titan: &mut crate::Estado| { Ok::<_, titan_runtime::Erro>(super::titan_conta(p_passo, estado_titan)) }).await",
+            "let mut p_nome: String = match pedido.caminho_texto(\"nome\") { Ok(v) => v, Err(r) => return r };",
+            "let mut p_req: titan_web::Requisicao = pedido.requisicao();",
+            "titan_web::protegido(async move { Ok::<_, titan_runtime::Erro>(super::titan_pagina(p_nome, &mut p_req)) }).await",
+            "|v: String| titan_web::html(&v)",
+            "None | Some(\"servir\") => titan_web::iniciar(titan_servidor::app()),",
+        ] {
+            assert!(rust.contains(trecho), "falta {trecho:?} em:\n{rust}");
+        }
+        assert!(!rust.contains("titan_main"), "{rust}");
+    }
+
+    #[test]
     fn emit_args_by_param_usa_a_posicao_certa_por_tipo_do_parametro() {
         let loc = crate::ast::Loc { line: 0, col: 0 };
         let ctx = EmitCtx {
             qual: Qualificacao::default(),
             params: HashSet::new(),
             boxed: BoxedFields::new(),
+            efeitos: Rc::new(TabelaDeEfeitos::default()),
+            funcao: Inferido::default(),
+            json: false,
+            banco: false,
+            validaveis: Rc::new(HashSet::new()),
+            copia_estado: std::cell::Cell::new(false),
         };
         let args = vec![
             TypedExp {
@@ -4773,7 +6652,7 @@ end"#;
     }
 
     /// `//` inteiro sai por `titan_runtime::idiv`, nunca pelo `/` cru do
-    /// Rust; `//` float sai por `.floor()` sobre a divisão comum.
+    /// Rust; `//` float sai por `f64::floor` sobre a divisão comum.
     #[test]
     fn divisao_inteira_emite_idiv_do_runtime_e_floor_para_float() {
         let source = r#"function main(args: {string}): integer
@@ -4787,8 +6666,29 @@ end"#;
             "esperava chamada a idiv, obteve:\n{rust}"
         );
         assert!(
-            rust.contains("let b: f64 = (7.0 / 2.0).floor();"),
+            rust.contains("let b: f64 = f64::floor(7.0 / 2.0);"),
             "esperava floor para float, obteve:\n{rust}"
+        );
+    }
+
+    /// `%` inteiro sai por `titan_runtime::imod` (resto por zero em
+    /// português, sem `panic!`); `%` float segue o `%` do Rust (T124).
+    #[test]
+    fn resto_inteiro_emite_imod_do_runtime_e_float_fica_cru() {
+        let source = r#"function main(args: {string}): integer
+    local z: integer = 0
+    local a: integer = 7 % z
+    local b: float = 7.5 % 2.0
+    return 0
+end"#;
+        let rust = generate_source(source);
+        assert!(
+            rust.contains("let a: i64 = titan_runtime::imod(7, z);"),
+            "esperava chamada a imod, obteve:\n{rust}"
+        );
+        assert!(
+            rust.contains("let b: f64 = 7.5 % 2.0;"),
+            "esperava % cru para float, obteve:\n{rust}"
         );
     }
 
@@ -4965,7 +6865,7 @@ end"#;
             "assinatura sem tupla:\n{rust}"
         );
         assert!(
-            rust.contains("return (titan_runtime::idiv(a, b), a % b);"),
+            rust.contains("return (titan_runtime::idiv(a, b), titan_runtime::imod(a, b));"),
             "return sem tupla:\n{rust}"
         );
     }
@@ -5477,6 +7377,41 @@ end"#;
         assert!(rust.contains("if x.is_some() {"), "{rust}");
         assert!(rust.contains("if x.is_none() {"), "{rust}");
         assert!(!rust.contains("x != ()"), "{rust}");
+    }
+
+    /// O lado direito do `and` lê o nome que a esquerda estreitou (T68): em
+    /// Rust ele é desembrulhado num bloco, como no ramo. Achado na T168
+    /// (`p ~= nil and not ja_avaliou(p.id, ...)` não compilava).
+    #[test]
+    fn t168_estreitamento_no_and_desembrulha_no_lado_direito() {
+        let rust = generate_source(
+            "record P\n    id: integer\nend\n\
+             function main(args: {string}): integer\n\
+             \x20   local x: integer? = 1\n\
+             \x20   local p: P? = {id = 3}\n\
+             \x20   if x ~= nil and p ~= nil and p.id > x then\n\
+             \x20       print(\"\" .. x)\n\
+             \x20   end\n\
+             \x20   if x ~= nil and x > 0 and x < 9 then\n\
+             \x20       print(\"ok\")\n\
+             \x20   end\n\
+             \x20   if x ~= nil and true then\n\
+             \x20       print(\"sem leitura\")\n\
+             \x20   end\n\
+             \x20   return 0\n\
+             end",
+        );
+        assert!(
+            rust.contains("if ((x.is_some()) && (p.is_some())) && ({ let x: i64 = x.clone().unwrap(); let p: P = \
+                           p.clone().unwrap(); p.id > x }) {"),
+            "{rust}"
+        );
+        assert!(
+            rust.contains("if ((x.is_some()) && ({ let x: i64 = x.clone().unwrap(); x > 0 })) && ({ let x: i64 = \
+                           x.clone().unwrap(); x < 9 }) {"),
+            "{rust}"
+        );
+        assert!(rust.contains("if (x.is_some()) && true {"), "{rust}");
     }
 
     /// `nil ~= x` estreita igual — a ordem dos operandos não muda a emissão.
@@ -6523,6 +8458,11 @@ end"#;
     /// grafo (T80) entrega ao driver — e emite o `main.rs` multi-módulo.
     /// O último da lista é o principal, como no grafo.
     fn gera_modulos(fontes: &[(&str, &str)]) -> String {
+        gera_modulos_com(fontes, None)
+    }
+
+    /// [`gera_modulos`], com o módulo de sementes (T154).
+    fn gera_modulos_com(fontes: &[(&str, &str)], sementes: Option<&str>) -> String {
         let asts: Vec<_> = fontes
             .iter()
             .map(|(nome, fonte)| {
@@ -6563,8 +8503,36 @@ end"#;
                 programa: &checado.program,
             })
             .collect();
-        generate_modulos(&modulos, modulos.len() - 1)
+        generate_modulos(&modulos, modulos.len() - 1, OpcoesDoServidor { sementes, ..OpcoesDoServidor::default() })
             .unwrap_or_else(|e| panic!("erro de geração multi-módulo: {e}"))
+    }
+
+    #[test]
+    fn t154_semear_no_main() {
+        let dados = "modelo Categoria\n    nome: string\nend\n\
+                     function conta(): integer\n    return Categoria.contar()\nend\n";
+        let sementes = "import dados\nlocal plantadas = 0\n\
+                        function semear()\n    dados.Categoria.criar({nome = \"Casa\"})\n    plantadas = plantadas + 1\nend\n";
+        let app = "import dados\nrotas api\n    get \"/conta\" -> dados.conta\nend\n";
+        let rust = gera_modulos_com(&[("dados", dados), ("sementes", sementes), ("app", app)], Some("sementes"));
+        for trecho in [
+            // Abre o banco, confere as migrações e roda a `semear` como um
+            // controlador que escreve: protegida, numa transação, com o
+            // estado do programa.
+            "Some(\"semear\") => std::process::exit(titan_web::semear(async {\n            \
+             titan_db::abre().await.map_err(|e| e.to_string())?;\n            \
+             titan_db::confere_migracoes(crate::TITAN_MIGRACOES).await?;\n            \
+             titan_web::prontidao::define(|| Box::pin(titan_db::responde()));\n            \
+             let estado = titan_web::compartilhar(crate::Estado::novo());\n            \
+             titan_web::resultado_das_sementes(titan_web::com_estado(&estado, async move |estado_titan: &mut crate::Estado| \
+             { titan_db::transacao(async move { crate::sementes::titan_semear(estado_titan).await }).await }).await)\n        })),",
+            "comando desconhecido '{outro}': use `servir` (o padrão), `rotas`, `openapi`, `saude`, `migracao` ou `semear`.",
+        ] {
+            assert!(rust.contains(trecho), "falta {trecho:?} em:\n{rust}");
+        }
+        // Sem sementes, nada de `semear`.
+        let sem = gera_modulos(&[("dados", dados), ("app", app)]);
+        assert!(!sem.contains("semear"), "{sem}");
     }
 
     #[test]
@@ -6742,5 +8710,483 @@ end"#;
             ),
             "gerado:\n{rust}"
         );
+    }
+
+    // ---- T115: métodos de record -------------------------------------
+
+    #[test]
+    fn t115_metodos_saem_num_impl_como_funcoes_associadas() {
+        let rust = generate_source(concat!(
+            "record Conta\n    saldo: integer\nend\n",
+            "function Conta.nova(): Conta\n    return {saldo = 0}\nend\n",
+            "function Conta:depositar(v: integer)\n    self.saldo = self.saldo + v\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local c = Conta.nova()\n",
+            "    c.depositar(5)\n",
+            "    c:depositar(1)\n",
+            "    return c.saldo\n",
+            "end",
+        ));
+        assert!(rust.contains("impl Conta {"), "{rust}");
+        assert!(rust.contains("pub fn titan_nova() -> Conta"), "{rust}");
+        assert!(
+            rust.contains("pub fn titan_depositar(self_titan: &mut Conta, v: i64)"),
+            "{rust}"
+        );
+        assert!(rust.contains("(self_titan).saldo = self_titan.saldo + v;"), "{rust}");
+        assert!(rust.contains("let mut c: Conta = Conta::titan_nova();"), "{rust}");
+        assert_eq!(
+            rust.matches("Conta::titan_depositar(&mut c, ").count(),
+            2,
+            "`.` e `:` geram a mesma chamada: {rust}"
+        );
+    }
+
+    #[test]
+    fn t115_record_sem_metodos_nao_ganha_impl() {
+        let rust = generate_source(concat!(
+            "record P\n    x: integer\nend\n",
+            "function main(args: {string}): integer\n    local p: P = {x = 1}\n    return p.x\nend",
+        ));
+        assert!(!rust.contains("impl P"), "{rust}");
+    }
+
+    #[test]
+    fn t115_composto_temporario_como_argumento_nao_entra_em_panic() {
+        // Até a T115 isto caía no `unreachable!` de `emit_place_expr`.
+        let rust = generate_source(concat!(
+            "record P\n    x: integer\nend\n",
+            "function mk(): P\n    return {x = 3}\nend\n",
+            "function dobra(p: P): integer\n    return p.x * 2\nend\n",
+            "function main(args: {string}): integer\n    return dobra(mk())\nend",
+        ));
+        assert!(rust.contains("titan_dobra(&mut (titan_mk()))"), "{rust}");
+    }
+
+    #[test]
+    fn t115_parametro_composto_com_nome_de_palavra_do_rust_sai_escapado() {
+        let rust = generate_source(concat!(
+            "record P\n    x: integer\nend\n",
+            "function zera(type: P)\n    type.x = 0\nend\n",
+            "function main(args: {string}): integer\n    local p: P = {x = 1}\n    zera(p)\n    return p.x\nend",
+        ));
+        assert!(rust.contains("(r#type).x = 0;"), "{rust}");
+    }
+
+    // ---- T116: efeitos inferidos -------------------------------------
+
+    #[test]
+    fn t116_funcao_assincrona_e_falivel_vira_async_result() {
+        let rust = generate_source(concat!(
+            "import tempo\n",
+            "function pausa(ms: integer)\n    tempo.esperar(ms)\nend\n",
+            "function main(args: {string}): integer\n    pausa(1)\n    return 0\nend",
+        ));
+        assert!(
+            rust.contains("pub async fn titan_pausa(ms: i64) -> Result<(), titan_runtime::Erro> {"),
+            "{rust}"
+        );
+        assert!(rust.contains("    titan_tempo::esperar(ms).await?;\n    Ok(())\n}"), "{rust}");
+        assert!(rust.contains("titan_pausa(1).await?;"), "{rust}");
+        assert!(rust.contains("return Ok(0);"), "{rust}");
+        assert!(
+            rust.contains(
+                "std::process::exit(titan_runtime::encerrar(titan_runtime::executar(titan_main(&mut args))) as i32);"
+            ),
+            "{rust}"
+        );
+    }
+
+    #[test]
+    fn t116_so_falivel_nao_usa_executor() {
+        let rust = generate_source(concat!(
+            "import tempo\n",
+            "function main(args: {string}): integer\n    return tempo.duracao_ms(\"1s\")\nend",
+        ));
+        assert!(!rust.contains("async"), "{rust}");
+        assert!(!rust.contains(".await"), "{rust}");
+        assert!(rust.contains("return Ok(titan_tempo::duracao_ms("), "{rust}");
+        assert!(
+            rust.contains("std::process::exit(titan_runtime::encerrar(titan_main(&mut args)) as i32);"),
+            "{rust}"
+        );
+    }
+
+    #[test]
+    fn t116_recursao_assincrona_leva_box_pin_so_dentro_do_ciclo() {
+        let rust = generate_source(concat!(
+            "import tempo\n",
+            "function conta(n: integer): integer\n",
+            "    if n == 0 then\n        return 0\n    end\n",
+            "    tempo.esperar(0)\n    return 1 + conta(n - 1)\nend\n",
+            "function main(args: {string}): integer\n    return conta(3)\nend",
+        ));
+        assert!(rust.contains("return Ok(1 + Box::pin(titan_conta(n - 1)).await?);"), "{rust}");
+        // De fora do ciclo, a chamada não precisa de caixa.
+        assert!(rust.contains("return Ok(titan_conta(3).await?);"), "{rust}");
+    }
+
+    #[test]
+    fn t116_recursao_pura_e_return_sem_valor_ficam_como_antes() {
+        let rust = generate_source(concat!(
+            "function fat(n: integer): integer\n",
+            "    if n == 0 then\n        return 1\n    end\n    return n * fat(n - 1)\nend\n",
+            "function main(args: {string}): integer\n    return fat(3)\nend",
+        ));
+        assert!(!rust.contains("Box::pin"), "{rust}");
+        assert!(!rust.contains("Result<"), "{rust}");
+        assert!(rust.contains("return n * titan_fat(n - 1);"), "{rust}");
+    }
+
+    #[test]
+    fn t116_funcao_falivel_que_termina_em_return_nao_ganha_ok_extra() {
+        let rust = generate_source(concat!(
+            "import tempo\n",
+            "function f(x: integer)\n",
+            "    if x > 0 then\n        tempo.esperar(x)\n        return nil\n    else\n        return nil\n    end\nend\n",
+            "function main(args: {string}): integer\n    f(1)\n    return 0\nend",
+        ));
+        assert_eq!(rust.matches("return Ok(());").count(), 2, "{rust}");
+        assert!(!rust.contains("    Ok(())\n}"), "{rust}");
+    }
+
+    #[test]
+    fn t116_metodo_assincrono_no_impl() {
+        let rust = generate_source(concat!(
+            "import tempo\n",
+            "record C\n    n: integer\nend\n",
+            "function C:tique()\n    tempo.esperar(1)\n    self.n = self.n + 1\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local c: C = {n = 0}\n    c.tique()\n    return c.n\nend",
+        ));
+        assert!(
+            rust.contains("pub async fn titan_tique(self_titan: &mut C) -> Result<(), titan_runtime::Erro> {"),
+            "{rust}"
+        );
+        assert!(rust.contains("C::titan_tique(&mut c).await?;"), "{rust}");
+    }
+
+    // ---- T117: JSON --------------------------------------------------
+
+    #[test]
+    fn t117_derives_do_serde_so_com_json() {
+        let com = generate_source(concat!(
+            "import json\n",
+            "enum Cor\n    Azul\n    Cinza(integer)\nend\n",
+            "record P\n    self: string\n    type: string\n    cor: Cor\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local p: P = {self = \"a\", type = \"b\", cor = Azul}\n",
+            "    print(json.codifica(p))\n",
+            "    local q = json.decodifica(\"{}\") as P\n",
+            "    return 0\n",
+            "end",
+        ));
+        assert!(
+            com.contains(
+                "#[derive(Clone, Debug, PartialEq, titan_json::serde::Serialize, titan_json::serde::Deserialize)]\n#[serde(crate = \"titan_json::serde\")]\npub struct P {"
+            ),
+            "{com}"
+        );
+        assert!(com.contains("#[serde(tag = \"tipo\", content = \"dados\")]\npub enum Cor {"), "{com}");
+        // `self` vira `self_titan` no Rust e volta a `self` no JSON; `type`
+        // sai `r#type`, que o serde já entende.
+        assert!(com.contains("    #[serde(rename = \"self\")]\n    pub self_titan: String,"), "{com}");
+        assert!(!com.contains("rename = \"type\""), "{com}");
+        assert!(com.contains("titan_json::codifica(&p)"), "{com}");
+        assert!(com.contains("titan_json::decodifica::<P>(&\"{}\".to_string())?"), "{com}");
+
+        let sem = generate_source(concat!(
+            "import json\n",
+            "record P\n    x: integer\nend\n",
+            "function main(args: {string}): integer\n    local p: P = {x = 1}\n    return p.x\nend",
+        ));
+        assert!(!sem.contains("serde"), "importar sem chamar não muda o Rust: {sem}");
+    }
+
+    #[test]
+    fn t117_codifica_de_parametro_composto_nao_reempresta() {
+        let rust = generate_source(concat!(
+            "import json\n",
+            "record P\n    x: integer\nend\n",
+            "function mostra(p: P): string\n    return json.codifica(p)\nend\n",
+            "function main(args: {string}): integer\n    local p: P = {x = 1}\n    print(mostra(p))\n    return 0\nend",
+        ));
+        assert!(rust.contains("return titan_json::codifica(p);"), "{rust}");
+    }
+
+    // ---- T118: regras de validação -----------------------------------
+
+    #[test]
+    fn t118_validar_chama_o_runtime_por_regra_e_desce_nos_aninhados() {
+        let rust = generate_source(concat!(
+            "record Item\n    preco: float minimo 0\nend\n",
+            "record P\n",
+            "    nome: string tamanho 1..3\n",
+            "    email: string? formato email\n",
+            "    itens: {Item} tamanho 1..2\n",
+            "    por_nome: {string: Item}\n",
+            "    n: integer um_de(1, 2), padrao 1\n",
+            "end\n",
+            "function main(args: {string}): integer\n",
+            "    local p: P = {nome = \"a\", email = nil, itens = {}, por_nome = {}}\n",
+            "    return #p.validar()\n",
+            "end",
+        ));
+        for trecho in [
+            "pub fn titan_validar(self_titan: &mut P) -> std::collections::HashMap<String, String> {",
+            "titan_runtime::validacao::tamanho_texto(&mut erros, \"nome\", self_titan.nome.as_str(), 1, 3);",
+            "if let Some(v1) = &mut self_titan.email {",
+            "titan_runtime::validacao::email(&mut erros, \"email\", (*v1).as_str());",
+            "titan_runtime::validacao::tamanho_itens(&mut erros, \"itens\", self_titan.itens.len(), 1, 2, \"item\", \"itens\");",
+            "let c2 = format!(\"{}[{}]\", \"itens\", i2 + 1);",
+            "titan_runtime::validacao::aninhado(&mut erros, c2.as_str(), Item::titan_validar(&mut (*e2)));",
+            "let c3 = format!(\"{}.{}\", \"por_nome\", k3);",
+            "titan_runtime::validacao::um_de_inteiro(&mut erros, \"n\", self_titan.n, &[1, 2]);",
+            "titan_runtime::validacao::minimo_float(&mut erros, \"preco\", self_titan.preco, 0.0);",
+            "return titan_runtime::map_len(&P::titan_validar(&mut p));",
+            "n: 1 }",
+        ] {
+            assert!(rust.contains(trecho), "faltou {trecho}:\n{rust}");
+        }
+    }
+
+    #[test]
+    fn t118_padrao_vira_default_do_serde_com_json() {
+        let rust = generate_source(concat!(
+            "import json\n",
+            "record P\n    n: integer padrao 2\n    f: float padrao 1\n    o: string? padrao \"x\"\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local p = json.decodifica(\"{}\") as P\n",
+            "    return p.n\n",
+            "end",
+        ));
+        for trecho in [
+            "#[serde(default = \"P::titan_padrao_n\")]\n    pub n: i64,",
+            "pub fn titan_padrao_n() -> i64 {\n        2\n    }",
+            "pub fn titan_padrao_f() -> f64 {\n        1.0\n    }",
+            "pub fn titan_padrao_o() -> Option<String> {\n        Some(\"x\".to_string())\n    }",
+        ] {
+            assert!(rust.contains(trecho), "faltou {trecho}:\n{rust}");
+        }
+        // Sem JSON, o `padrao` não gera nada no tipo.
+        let sem = generate_source(concat!(
+            "record P\n    n: integer padrao 2\nend\n",
+            "function main(args: {string}): integer\n    local p: P = {}\n    return p.n\nend",
+        ));
+        assert!(!sem.contains("impl P"), "{sem}");
+        assert!(sem.contains("P { n: 2 }"), "{sem}");
+    }
+
+    // ------------------------------------------------------------------
+    // T126 — variáveis de módulo
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn t126_estado_vira_struct_parametro_e_campo() {
+        let rust = generate_source(
+            "local n = 0\nlocal nomes: {string} = {}\n\
+             function poe(s: string)\n    n = n + 1\n    nomes[#nomes + 1] = s\nend\n\
+             function pura(x: integer): integer\n    return x * 2\nend\n\
+             function main(args: {string}): integer\n    poe(\"a\")\n    for s in nomes do\n        print(s)\n    end\n    return pura(n)\nend",
+        );
+        assert!(rust.contains("#[derive(Clone)]\npub struct EstadoDoModulo {\n    pub n: i64,\n    pub nomes: Vec<String>,\n}"), "{rust}");
+        assert!(rust.contains("            n: 0,\n            nomes: vec![],\n"), "{rust}");
+        assert!(rust.contains("pub fn titan_poe(s: String, estado_titan: &mut crate::Estado) {"), "{rust}");
+        assert!(rust.contains("    estado_titan.n = estado_titan.n + 1;"), "{rust}");
+        assert!(rust.contains("pub fn titan_pura(x: i64) -> i64 {"), "função sem estado fica igual: {rust}");
+        assert!(rust.contains("    titan_poe(\"a\".to_string(), estado_titan);"), "{rust}");
+        assert!(rust.contains("in estado_titan.nomes.clone().iter()"), "o for-in percorre uma cópia: {rust}");
+        assert!(rust.contains("return titan_pura(estado_titan.n);"), "{rust}");
+        assert!(rust.contains("pub type Estado = EstadoDoModulo;"), "{rust}");
+        assert!(
+            rust.contains("    let mut estado = crate::Estado::novo();\n    std::process::exit(titan_main(&mut args, &mut estado) as i32);"),
+            "{rust}"
+        );
+    }
+
+    #[test]
+    fn t126_programa_sem_variavel_de_modulo_nao_ganha_estado() {
+        let rust = generate_source("function main(args: {string}): integer\n    return 0\nend");
+        assert!(!rust.contains("Estado"), "{rust}");
+        assert!(!rust.contains("estado"), "{rust}");
+    }
+
+    #[test]
+    fn t126_estado_multi_modulo_tem_um_campo_por_modulo() {
+        let rust = gera_modulos(&[
+            ("contador", "local n = 0\nfunction conta(): integer\n    n = n + 1\n    return n\nend\n"),
+            (
+                "app",
+                "import contador\nfunction main(args: {string}): integer\n    return contador.conta()\nend\n",
+            ),
+        ]);
+        assert!(rust.contains("estado_titan.contador.n = estado_titan.contador.n + 1;"), "{rust}");
+        assert!(rust.contains("crate::contador::titan_conta(estado_titan)"), "{rust}");
+        assert!(rust.contains("pub struct Estado {\n    pub contador: crate::contador::EstadoDoModulo,\n}"), "{rust}");
+        assert!(rust.contains("contador: crate::contador::EstadoDoModulo::novo(),"), "{rust}");
+        assert!(rust.contains("crate::app::titan_main(&mut args, &mut estado)"), "{rust}");
+    }
+
+    #[test]
+    fn t148_modelo_vira_struct_com_relacao_e_privado() {
+        let modelos = concat!(
+            "modelo Categoria\n    nome: string\n    gastos: {Gasto}\nend\n",
+            "modelo Gasto\n    categoria: Categoria\n    nota: string?  privado\nend\n",
+        );
+        let com = generate_source(&format!(
+            "import json\n{modelos}function main(args: {{string}}): integer\n\
+             \x20   local g: Gasto = {{categoria_id = 1, nota = nil}}\n    print(json.codifica(g))\n\
+             \x20   print(\"\" .. g.categoria.nome)\n    return 0\nend"
+        ));
+        let relacao = "#[serde(default, skip_serializing_if = \"titan_runtime::Relacao::nao_esta_carregada\")]";
+        assert!(com.contains(&format!("    {relacao}\n    pub categoria: titan_runtime::Relacao<Categoria>,")), "{com}");
+        assert!(com.contains(&format!("    {relacao}\n    pub gastos: titan_runtime::Relacao<Vec<Gasto>>,")), "{com}");
+        assert!(com.contains("    #[serde(skip_serializing)]\n    pub nota: Option<String>,"), "{com}");
+        assert!(com.contains("    pub categoria_id: i64,"), "{com}");
+        assert!(com.contains("categoria: titan_runtime::Relacao::nao_carregada()"), "{com}");
+        assert!(com.contains("(*g.categoria.le(\"Gasto\", \"categoria\")).nome"), "{com}");
+        // Sem JSON, nenhum atributo do serde.
+        let sem = generate_source(&format!(
+            "{modelos}function main(args: {{string}}): integer\n    return 0\nend"
+        ));
+        assert!(sem.contains("    pub categoria: titan_runtime::Relacao<Categoria>,\n    pub nota: Option<String>,"), "{sem}");
+        assert!(!sem.contains("serde"), "{sem}");
+    }
+
+    #[test]
+    fn t150_consulta_vira_titan_db_com_await_e_selecionar_monta_o_record() {
+        let rust = generate_source(concat!(
+            "import tempo\nenum Forma\n    Pix\n    Cartao\nend\n",
+            "modelo Gasto\n    descricao: string\n    valor: decimal\n    dia: data\n    forma: Forma\n    nota: string?\nend\n",
+            "record Mes\n    mes: integer\n    total: decimal\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local busca = \"luz\"\n",
+            "    local c = Gasto.onde(descricao.contem(busca) and nota == nil).ordenar_desc(dia).limite(3)\n",
+            "    local n = c.contar()\n",
+            "    local ms: {Mes} = Gasto.onde(forma.em({Pix})).agrupar(tempo.mes(dia)).selecionar({mes = tempo.mes(dia), total = soma(valor)})\n",
+            "    return n\nend",
+        ));
+        // O modelo sabe virar linha, e o enum vai ao banco como texto.
+        assert!(rust.contains("impl titan_db::Modelo for Gasto {"), "{rust}");
+        assert!(rust.contains("titan_db::Coluna { nome: \"nota\", tipo: titan_db::TipoDb::Texto { maximo: None }, nulo: true },"), "{rust}");
+        assert!(rust.contains("impl titan_db::ParaValor for Forma {"), "{rust}");
+        assert!(rust.contains("outro => Err(titan_db::variante_desconhecida(\"Forma\", outro)),"), "{rust}");
+        // Os passos encadeiam sobre a consulta; o valor do programa vai como parâmetro.
+        assert!(rust.contains(
+            "let c: titan_db::Consulta = titan_db::Consulta::de(<Gasto as titan_db::Modelo>::tabela())\
+             .onde(titan_db::Expr::E(vec![titan_db::Expr::Contem(Box::new(titan_db::Expr::Coluna(\"descricao\")), busca.clone()), \
+             titan_db::Expr::Nulo(Box::new(titan_db::Expr::Coluna(\"nota\")))]))\
+             .ordenar(titan_db::Alvo::Coluna(\"dia\"), true).limite(3);"
+        ), "{rust}");
+        // O fim vai ao banco, sem parênteses a mais em volta do `.await?`.
+        assert!(rust.contains("let n: i64 = titan_db::contar(c.clone()).await?;"), "{rust}");
+        assert!(rust.contains(".agrupar(vec![titan_db::Expr::Parte(titan_db::Parte::Mes, Box::new(titan_db::Expr::Coluna(\"dia\")))])"), "{rust}");
+        assert!(rust.contains(
+            "|mut v: std::vec::IntoIter<titan_db::Valor>| -> Result<Mes, titan_db::ErroDeBanco> { Ok(Mes { \
+             mes: titan_db::DeValor::de_valor(titan_db::proximo(&mut v)?)?, total: titan_db::DeValor::de_valor(titan_db::proximo(&mut v)?)? }) }).await?;"
+        ), "{rust}");
+        // Sem modelo, nada do banco.
+        let sem = generate_source("function main(args: {string}): integer\n    return 0\nend");
+        assert!(!sem.contains("titan_db"), "{sem}");
+    }
+
+    #[test]
+    fn t151_active_record_vira_chamadas_ao_titan_db() {
+        let rust = generate_source(concat!(
+            "modelo Categoria\n    nome: string  tamanho 1..60, unico\n    gastos: {Gasto}\nend\n",
+            "modelo Tag\n    nome: string\n    gastos: {Gasto}\nend\n",
+            "modelo Gasto\n    descricao: string  tamanho 1..200\n    pago: boolean\n    categoria: Categoria?\n",
+            "    tags: {Tag}\n    criado_em: data_hora  automatico\nend\n",
+            "function main(args: {string}): integer\n",
+            "    local g = Gasto.criar({descricao = \"Luz\", pago = false, categoria_id = nil})\n",
+            "    g.pago = true\n    g:salvar()\n",
+            "    for x in Gasto.com(categoria, tags).todos() do\n        x:salvar()\n    end\n",
+            "    local um? = Gasto.buscar(g.id)\n",
+            "    local n = Gasto.onde(pago).atualizar({descricao = \"pago\"})\n",
+            "    g:excluir()\n",
+            "    return n + Gasto.onde(pago == false).excluir()\nend",
+        ));
+        // O modelo diz o nome, o id, as colunas a gravar (sem o id), as
+        // regras e o `automatico`.
+        assert!(rust.contains("fn nome() -> &'static str {\n        \"Gasto\"\n    }"), "{rust}");
+        assert!(rust.contains("fn define_id(&mut self, id: i64) {\n        self.id = id;\n    }"), "{rust}");
+        assert!(rust.contains(
+            "vec![\n            (\"descricao\", titan_db::ParaValor::para_valor(&self.descricao)),\n            (\"pago\", titan_db::ParaValor::para_valor(&self.pago)),\n            (\"categoria_id\""
+        ), "{rust}");
+        assert!(rust.contains("        Gasto::titan_validar(self)\n"), "{rust}");
+        assert!(rust.contains("if self.criado_em == titan_runtime::DataHora::lit(0) {\n            self.criado_em = agora;"), "{rust}");
+        // Cada relação carrega pelo nome; a ligação é uma tabela estática.
+        assert!(rust.contains(
+            "\"categoria\" => titan_db::carrega_pertence_a::<Gasto, Categoria>(b, linhas, |r| titan_db::Chave::chave(&r.categoria_id), |r, v| r.categoria = titan_runtime::Relacao::carregada(v)).await,"
+        ), "{rust}");
+        assert!(rust.contains(
+            "\"gastos\" => titan_db::carrega_tem_muitos::<Categoria, Gasto>(b, linhas, \"categoria_id\", |o| titan_db::Chave::chave(&o.categoria_id), |r, v| r.gastos = titan_runtime::Relacao::carregada(v)).await,"
+        ), "{rust}");
+        assert!(rust.contains("static TITAN_LIGACAO_GASTO_TAGS: titan_db::Tabela = titan_db::Tabela {\n    nome: \"gasto_tag\","), "{rust}");
+        assert!(rust.contains("_ => Err(titan_db::ErroDeBanco::Valor(format!(\"'Gasto' não tem a relação '{relacao}'.\"))),"), "{rust}");
+        // As operações.
+        assert!(rust.contains("let mut g: Gasto = titan_db::criar::<Gasto>(Gasto { id: 0, "), "{rust}");
+        assert!(rust.contains("    titan_db::salvar(&mut g).await?;\n"), "{rust}");
+        assert!(rust.contains(".com(&[\"categoria\", \"tags\"])).await?.iter() {\n        let mut x: Gasto = "), "{rust}");
+        assert!(rust.contains("        titan_db::salvar(&mut x).await?;\n"), "{rust}");
+        assert!(rust.contains("titan_db::buscar::<Gasto>(titan_db::Consulta::de(<Gasto as titan_db::Modelo>::tabela()), g.id).await?"), "{rust}");
+        // O `atualizar` em massa confere as regras do campo antes de gravar.
+        assert!(rust.contains(
+            "let n: i64 = { #[allow(unused_mut)] let mut titan_campo_0: String = \"pago\".to_string(); \
+             let mut erros: std::collections::HashMap<String, String> = std::collections::HashMap::new(); \
+             titan_runtime::validacao::tamanho_texto(&mut erros, \"descricao\", titan_campo_0.as_str(), 1, 200); \
+             if !erros.is_empty() { return Err(titan_runtime::Erro::invalido(\"Gasto\", erros)); } \
+             titan_db::atualizar::<Gasto>("
+        ), "{rust}");
+        assert!(rust.contains("vec![(\"descricao\", titan_db::ParaValor::para_valor(&titan_campo_0))]).await? };"), "{rust}");
+        assert!(rust.contains("    titan_db::excluir(&g).await?;\n"), "{rust}");
+        assert!(rust.contains("titan_db::excluir_todos::<Gasto>("), "{rust}");
+    }
+
+    #[test]
+    fn t152_transacao_abertura_e_ligacoes() {
+        let rust = generate_source(concat!(
+            "import web\n",
+            "modelo Categoria\n    nome: string\n    gastos: {Gasto}\nend\n",
+            "modelo Tag\n    nome: string\n    gastos: {Gasto}\nend\n",
+            "modelo Gasto\n    descricao: string\n    categoria: Categoria?\n    tags: {Tag}\nend\n",
+            "record Par\n    gasto: integer\n    tag: integer\nend\n",
+            "local ligados = 0\n",
+            "function liga(par: Par): integer\n",
+            "    local g? = Gasto.buscar(par.gasto)\n    local t? = Tag.buscar(par.tag)\n",
+            "    if g ~= nil then\n        if t ~= nil then\n            g:ligar(tags, t)\n            ligados = ligados + 1\n        end\n    end\n",
+            "    return ligados\nend\n",
+            "function apaga(g: Gasto, t: Tag)\n    g:desligar(tags, t)\n    g:excluir()\nend\n",
+            "function conta(): integer\n    return Gasto.contar()\nend\n",
+            "rotas api\n    post \"/ligar\" -> liga\n    get \"/conta\" -> conta\nend\n",
+        ));
+        for trecho in [
+            // A ligação é uma `static` do módulo, usada pelo `carrega` e
+            // pelas `ligacoes`.
+            "static TITAN_LIGACAO_GASTO_TAGS: titan_db::Tabela = titan_db::Tabela {\n    nome: \"gasto_tag\",",
+            "titan_db::Ligacao { relacao: \"tags\", tabela: &TITAN_LIGACAO_GASTO_TAGS, coluna_daqui: \"gasto_id\", coluna_de_la: \"tag_id\" },",
+            "titan_db::Ligacao { relacao: \"gastos\", tabela: &TITAN_LIGACAO_TAG_GASTOS, coluna_daqui: \"tag_id\", coluna_de_la: \"gasto_id\" },",
+            "titan_db::carrega_muitos_para_muitos::<Gasto, Tag>(b, linhas, &TITAN_LIGACAO_GASTO_TAGS, \"gasto_id\", \"tag_id\",",
+            "titan_db::ChaveEstrangeira { coluna: \"categoria_id\", modelo: \"Categoria\", tabela: <Categoria as titan_db::Modelo>::tabela() },",
+            // `ligar` empresta os dois; o parâmetro composto já é `&mut T`.
+            "titan_db::ligar(&g, \"tags\", &t).await?;",
+            "titan_db::desligar(&*g, \"tags\", &*t).await?;",
+            "titan_db::excluir(&*g).await?;",
+            // Quem escreve roda numa transação, dentro do lock do estado; quem
+            // só lê, não.
+            "titan_web::com_estado(&estado, async move |estado_titan: &mut crate::Estado| { titan_db::transacao(async move { super::titan_liga(&mut p_par, estado_titan).await }).await }).await",
+            "titan_web::protegido(async move { super::titan_conta().await }).await",
+            // O banco abre ao subir, e as migrações do binário têm de estar
+            // aplicadas (T153); `migracao` é um subcomando.
+            "None | Some(\"servir\") => titan_web::iniciar_com(titan_servidor::app(), async {\n            \
+             titan_db::abre().await.map_err(|e| e.to_string())?;\n            \
+             titan_db::confere_migracoes(crate::TITAN_MIGRACOES).await?;\n            \
+             titan_web::prontidao::define(|| Box::pin(titan_db::responde()));\n            Ok(())\n        }),",
+            "Some(\"migracao\") => std::process::exit(titan_db::comando_de_migracao(crate::TITAN_MIGRACOES, &args[1..])),",
+            "comando desconhecido '{outro}': use `servir` (o padrão), `rotas`, `openapi`, `saude` ou `migracao`.",
+            "pub const TABELA: &str = \"POST    /ligar  liga  [escreve]\\nGET     /conta  conta\\n\";",
+        ] {
+            assert!(rust.contains(trecho), "falta {trecho:?} em:\n{rust}");
+        }
     }
 }

@@ -1,0 +1,49 @@
+# Exemplo do Titan Web (Fase 7): uma loja com o catálogo num SQLite (F4), e
+# com contas, administração e fotos (F6).
+#
+#   cd examples/web/loja
+#   export TITAN_BANCO_URL=sqlite://loja.db
+#   export TITAN_ARQUIVOS=disco:.titan/arquivos   (as fotos)
+#   export TITAN_SMTP_URL=log:                    (os e-mails saem no log)
+#   export TITAN_SEGREDO=$(openssl rand -base64 48)
+#   titan construir
+#   ./loja migracao aplicar     (cria as tabelas, pelas migrações de migracoes/)
+#   ./loja semear               (os seis produtos e duas avaliações; rodar de
+#                                novo não duplica)
+#   ./loja                      (ou: titan servir)
+#   abra http://localhost:8000
+#
+# Para administrar: cadastre-se com dona@loja.exemplo, confirme pelo link que
+# sai no log, rode `./loja semear` de novo e abra /admin.
+#
+# - o catálogo é o `modelo Produto` (src/catalogo.titan); mudou o modelo,
+#   `titan migracao criar` escreve a próxima migração;
+# - `/` e `/p/{id}` são telas: o servidor desenha a primeira página, e o
+#   navegador troca uma pela outra sem recarregar, só com as props;
+# - o botão de comprar é uma ilha: o único trecho com estado no navegador;
+# - `/sobre` é uma página SSR comum, sem JavaScript;
+# - `/p/{id}/avaliar` é o formulário de avaliação (T168): SSR, com o PRG e o
+#   aviso no detalhe; o `formulario.js` mostra os erros sem recarregar;
+# - as contas são de `titan gerar autenticacao`, na moldura da loja
+#   (src/contas.titan); quem entrou avalia com o nome já preenchido;
+# - `/admin` é a administração dos modelos (T182), em uma linha das rotas;
+# - `/fotos/{id}/trocar` recebe a foto do produto (src/fotos.titan);
+# - `/api/produtos` é o mesmo catálogo em JSON;
+# - um erro (o endereço que não existe, o 500) mostra a página da loja a
+#   quem pede HTML: `erro -> paginas.erro` (T166).
+[pacote]
+nome = "loja"
+principal = "src/app.titan"
+
+[modulos]
+contas = "src/contas.titan"
+catalogo = "src/catalogo.titan"
+ui = "src/ui.titan"
+carrinho = "src/carrinho.titan"
+avaliacoes = "src/avaliacoes.titan"
+fotos = "src/fotos.titan"
+telas = "src/telas.titan"
+paginas = "src/paginas.titan"
+
+[web]
+sementes = "src/sementes.titan"

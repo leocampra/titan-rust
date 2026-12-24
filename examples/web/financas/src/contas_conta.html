@@ -1,0 +1,33 @@
+<Moldura titulo="Sua conta">
+  <section class="conta">
+    <h1>Sua conta</h1>
+    {#se aviso ~= ""}<p class="aviso">{aviso}</p>{/se}
+    <p>{nome} &lt;{endereco}&gt;</p>
+    {#se not confirmado}
+    <form acao={rota("contas.reenvia")}>
+      <p>O e-mail ainda não foi confirmado: abra o link que mandamos.</p>
+      <button>Mandar o link de novo</button>
+    </form>
+    {/se}
+    <h2>Trocar a senha</h2>
+    <form acao={rota("contas.troca_senha")}>
+      <label for="atual">Senha atual</label>
+      <input id="atual" name="atual" type="password" autocomplete="current-password">
+      <button class="ver" type="button" data-titan-mostra="atual" hidden>Ver a senha atual</button>
+      {@erro atual}
+      <label for="nova">Senha nova (pelo menos 12 caracteres)</label>
+      <input id="nova" name="nova" type="password" autocomplete="new-password">
+      <meter data-titan-forca="nova" min="0" max="4" low="2" high="3" optimum="4" aria-label="Força da senha" hidden></meter>
+      <button class="ver" type="button" data-titan-mostra="nova" hidden>Ver a senha nova</button>
+      {@erro nova}
+      <button>Trocar a senha</button>
+    </form>
+    <h2>Aparelhos</h2>
+    <form acao={rota("contas.sai_de_todos")}>
+      <button>Sair de todos os outros aparelhos</button>
+    </form>
+    <form acao={rota("contas.sai")}>
+      <button>Sair</button>
+    </form>
+  </section>
+</Moldura>

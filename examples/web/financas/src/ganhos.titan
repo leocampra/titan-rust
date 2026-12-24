@@ -1,0 +1,127 @@
+-- Ganhos (titan gerar recurso): a lista, o cadastro, o detalhe, a edição e a
+-- exclusão, em /ganhos. O módulo é do programa: mude o que quiser.
+--
+-- Cada registro é de quem o criou: toda consulta começa pelo dono, e o de outra
+-- pessoa responde 404, como o que não existe.
+import web
+import sessao
+import formata
+import tempo
+import contas
+
+modelo Ganho
+    dono: contas.Usuario
+    descricao: string     tamanho 1..200
+    valor: decimal        minimo 0.01, maximo 9999999999.99, casas 2
+    dia: data             indice
+    criado_em: data_hora  automatico
+end
+
+-- O que o formulário manda. O dono não está aqui: é quem entrou, e nunca vem de
+-- fora.
+record DadosDeGanho
+    descricao: string  tamanho 1..200
+    valor: decimal     minimo 0.01, maximo 9999999999.99
+    dia: data
+end
+
+componente GanhosLista
+    prop ganhos: {Ganho}
+    prop aviso: string?
+    prop pagina: integer
+    prop paginas: integer
+    visao "ganhos_lista.html"
+    estilo "ganhos.css"
+end
+
+componente GanhosMostra
+    prop ganho: Ganho
+    prop aviso: string?
+    visao "ganhos_mostra.html"
+    estilo "ganhos.css"
+end
+
+componente GanhosNovo
+    prop hoje: data
+    visao "ganhos_novo.html"
+    estilo "ganhos.css"
+end
+
+componente GanhosEdita
+    prop ganho: Ganho
+    visao "ganhos_edita.html"
+    estilo "ganhos.css"
+end
+
+-- O registro `qual`, se é de quem entrou.
+local function acha(u: contas.Usuario, qual: integer): Ganho?
+    return Ganho.onde(dono_id == u.id and id == qual).primeiro()
+end
+
+function lista(u: contas.Usuario, pagina: integer?): GanhosLista
+    local desta = 1
+    if pagina ~= nil and pagina > 1 then
+        desta = pagina
+    end
+    local total = Ganho.onde(dono_id == u.id).contar()
+    return {
+        ganhos = Ganho.onde(dono_id == u.id).ordenar_desc(dia).ordenar_desc(id).pagina(desta, 50).todos(),
+        aviso = sessao.aviso(),
+        pagina = desta,
+        paginas = (total + 49) // 50
+    }
+end
+
+function novo(u: contas.Usuario): GanhosNovo
+    return {hoje = tempo.hoje("America/Sao_Paulo")}
+end
+
+function cria(u: contas.Usuario, d: DadosDeGanho): web.Resposta
+    local ganho = Ganho.criar({
+        dono_id = u.id,
+        descricao = d.descricao,
+        valor = d.valor,
+        dia = d.dia
+    })
+    sessao.avisa(formata.moeda(ganho.valor, "BRL") .. " de " .. ganho.descricao .. ".")
+    return web.redireciona(rota("ganhos.mostra", ganho.id))
+end
+
+function mostra(u: contas.Usuario, id: integer): GanhosMostra?
+    local ganho? = acha(u, id)
+    if ganho ~= nil then
+        return {ganho = ganho, aviso = sessao.aviso()}
+    end
+    return nil
+end
+
+function edita(u: contas.Usuario, id: integer): GanhosEdita?
+    local ganho? = acha(u, id)
+    if ganho ~= nil then
+        return {ganho = ganho}
+    end
+    return nil
+end
+
+function atualiza(u: contas.Usuario, id: integer, d: DadosDeGanho): web.Resposta?
+    local ganho? = acha(u, id)
+    if ganho ~= nil then
+        ganho.descricao = d.descricao
+        ganho.valor = d.valor
+        ganho.dia = d.dia
+        ganho:salvar()
+        sessao.avisa("Alterações gravadas.")
+        return web.redireciona(rota("ganhos.mostra", ganho.id))
+    end
+    return nil
+end
+
+function remove(u: contas.Usuario, id: integer): web.Resposta?
+    local ganho? = acha(u, id)
+    if ganho ~= nil then
+        ganho:excluir()
+        sessao.avisa("Excluído.")
+        return web.redireciona(rota("ganhos.lista"))
+    end
+    return nil
+end

@@ -1,0 +1,87 @@
+-- Os testes de /ganhos (titan gerar recurso): `titan testar ganhos`. São do programa,
+-- como o módulo: mudou uma regra, mude o teste dela.
+import contas
+import formata
+import ganhos
+import teste
+
+-- Uma pessoa, com um nome de três letras.
+local function pessoa(nome: string): contas.Usuario
+    return contas.Usuario.criar({nome = nome, email = nome .. "@exemplo.com", senha_resumo = nome})
+end
+
+local function navegador_de(u: contas.Usuario): teste.Navegador
+    local n = teste.navegador()
+    n:entra(u.id, u.versao_da_sessao)
+    return n
+end
+
+local function preenchido(u: contas.Usuario): {string: string}
+    return {
+        ["descricao"] = "Um exemplo",
+        ["valor"] = "1.50",
+        ["dia"] = "2026-01-31"
+    }
+end
+
+function teste_cria_e_mostra()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    teste.igual(n:abre("/ganhos/novo").status, 200)
+    local r = n:envia("/ganhos", preenchido(u))
+    teste.igual(r.destino, "/ganhos/1")
+    teste.igual(ganhos.Ganho.contar(), 1)
+    r = n:abre("/ganhos/1")
+    teste.igual(r.status, 200)
+    teste.contem(r.corpo, formata.moeda(1.50, "BRL") .. " de Um exemplo.")
+    teste.contem(r.corpo, "Um exemplo")
+    teste.igual(n:abre("/ganhos").status, 200)
+end
+
+function teste_recusa_o_que_falta()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    local campos = preenchido(u)
+    campos["descricao"] = ""
+    local r = n:envia("/ganhos", campos)
+    teste.igual(r.status, 422)
+    teste.confere(r.erros["descricao"] ~= "")
+    teste.igual(ganhos.Ganho.contar(), 0)
+end
+
+function teste_edita_e_exclui()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    local campos = preenchido(u)
+    n:envia("/ganhos", campos)
+    teste.igual(n:abre("/ganhos/1/editar").status, 200)
+    campos["descricao"] = "Outro texto"
+    local r = n:envia_por("PUT", "/ganhos/1", campos)
+    teste.igual(r.destino, "/ganhos/1")
+    teste.igual(ganhos.Ganho.onde(descricao == "Outro texto").contar(), 1)
+
+    r = n:envia_por("DELETE", "/ganhos/1", {})
+    teste.igual(r.destino, "/ganhos")
+    teste.igual(ganhos.Ganho.contar(), 0)
+    teste.igual(n:abre("/ganhos/1").status, 404)
+end
+
+function teste_quem_nao_entrou_nao_ve_nada()
+    local r = teste.navegador():abre("/ganhos")
+    teste.confere(r.status == 303 or r.status == 401, "a página abriu sem entrar")
+end
+
+-- O registro da Ana não existe para a Bia: nem para ver, nem para mudar.
+function teste_o_de_outra_pessoa_e_404()
+    local u = pessoa("Ana")
+    navegador_de(u):envia("/ganhos", preenchido(u))
+    teste.igual(ganhos.Ganho.contar(), 1)
+    local bia = pessoa("Bia")
+    local n = navegador_de(bia)
+    teste.igual(n:abre("/ganhos/1").status, 404)
+    teste.igual(n:abre("/ganhos/1/editar").status, 404)
+    teste.igual(n:envia_por("PUT", "/ganhos/1", preenchido(bia)).status, 404)
+    teste.igual(n:envia_por("DELETE", "/ganhos/1", {}).status, 404)
+    teste.igual(ganhos.Ganho.onde(dono_id == u.id).contar(), 1)
+    teste.contem(n:abre("/ganhos").corpo, "Nada por aqui ainda.")
+end

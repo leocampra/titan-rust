@@ -1,0 +1,13 @@
+<li class="barra" tabindex="0">
+  <span class="nome">{#se fatia.ligacao ~= nil}<a href={fatia.ligacao}>{fatia.nome}</a>{:senao}{fatia.nome}{/se}</span>
+  <svg class="trilho" width="100%" height="16" aria-hidden="true">
+    {#se vezes}
+      <rect width={fatia.barra_das_vezes .. "%"} height="16" rx="4"></rect>
+    {:senao}
+      <rect width={fatia.barra_do_total .. "%"} height="16" rx="4"></rect>
+    {/se}
+    <rect width="4" height="16"></rect>
+  </svg>
+  <span class="valor">{#se vezes}{fatia.vezes}×{:senao}{formata.moeda(fatia.total, "BRL")}{/se}</span>
+  <span class="dica"><strong>{formata.moeda(fatia.total, "BRL")}</strong> em {fatia.vezes} {#se fatia.vezes == 1}gasto{:senao}gastos{/se}: {formata.numero(fatia.parte, 1)}% do mês, {formata.moeda(fatia.media, "BRL")} em média</span>
+</li>

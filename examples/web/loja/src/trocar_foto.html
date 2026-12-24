@@ -1,0 +1,9 @@
+<ui.Moldura titulo={"Foto de " .. produto.nome}>
+  <p class="trilha"><a href={rota("detalhe", produto.id)}>{produto.nome}</a> › Foto</p>
+  <h1>Foto de {produto.nome}</h1>
+  <form acao={rota("fotos.troca", produto.id)} class="avaliacao">
+    <label for="foto">PNG, JPEG ou WebP, até 5 MB</label>
+    <input id="foto" name="foto" type="file">
+    <button>Enviar a foto</button>
+  </form>
+</ui.Moldura>

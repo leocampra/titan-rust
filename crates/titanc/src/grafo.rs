@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::{self, TopLevel};
 use crate::capabilities;
+use crate::codegen::PREFIXO_DE_TESTE;
 use crate::lexer::{self, LexError};
 use crate::manifesto::{self, Manifesto, ManifestoError};
 use crate::parser::{self, ParseError};
@@ -53,10 +54,38 @@ pub struct Modulo {
     pub fonte: String,
     /// A AST, parseada uma vez só.
     pub programa: ast::Program,
+    /// Os templates (`visao`) dos componentes do módulo, na ordem dos
+    /// índices das `Loc` deslocadas (ver `visao::posicao_no_template`).
+    pub templates: Vec<PathBuf>,
+    /// Os `<Componente>` usados nos templates do módulo (T140).
+    pub usos: Vec<crate::visao::UsoDeComponente>,
+    /// O CSS com escopo dos componentes do módulo (T141).
+    pub estilos: Vec<String>,
     /// Os módulos **de usuário** que este importa, na ordem do fonte e sem
     /// repetição. Capabilities (`io`, `texto`, `data`) não entram: elas não
     /// são vértices do grafo, são dependências do `Cargo.toml` (T43).
     pub dependencias: Vec<String>,
+    /// Os arquivos de um módulo que o compilador escreveu (o admin, T182),
+    /// com o nome e o conteúdo: vão para `build/<nome>/<módulo>/`, para
+    /// quem quiser lê-los. Vazio num módulo do programa.
+    pub gerado: Vec<(String, String)>,
+}
+
+impl Modulo {
+    /// Um módulo de que não se leu nada (T191).
+    fn vazio(nome: &str, caminho: &Path) -> Modulo {
+        Modulo {
+            nome: nome.to_string(),
+            caminho: caminho.to_path_buf(),
+            fonte: String::new(),
+            programa: Vec::new(),
+            templates: Vec::new(),
+            usos: Vec::new(),
+            estilos: Vec::new(),
+            dependencias: Vec::new(),
+            gerado: Vec::new(),
+        }
+    }
 }
 
 /// O conjunto de fontes de um programa, já resolvido e ordenado.
@@ -70,6 +99,31 @@ pub struct Grafo {
     /// Índice do módulo principal (o que tem a `main`) dentro de
     /// [`Grafo::modulos`].
     pub principal: usize,
+    /// O diretório do `titan.toml` (onde fica o `publico/`, T142). `None`
+    /// num arquivo único.
+    pub raiz: Option<PathBuf>,
+    /// `[web] bancos` do manifesto (T150); vazio, vale o SQLite.
+    pub bancos: Vec<String>,
+    /// O módulo das sementes (T154), de `[web] sementes`.
+    pub sementes: Option<String>,
+    /// `[web] limite_de_envio` (T175), em bytes.
+    pub limite_de_envio: Option<u64>,
+    /// As mensagens de `traducoes/` (T184), que o driver lê.
+    pub traducoes: crate::traducoes::Traducoes,
+    /// `[web.oidc.NOME]` (T185).
+    pub oidc: Vec<crate::manifesto::ProvedorOidc>,
+    /// Os módulos de `testes/` (T188), na ordem dos arquivos. Vazio fora do
+    /// `titan testar`.
+    pub testes: Vec<String>,
+}
+
+/// A pasta dos testes (T188), ao lado do `titan.toml`.
+pub const PASTA_DE_TESTES: &str = "testes";
+
+/// `testes_gastos` → `testes/gastos.titan`: do nome do módulo no grafo ao
+/// arquivo que o autor conhece.
+pub fn arquivo_de_teste(modulo: &str) -> String {
+    format!("{PASTA_DE_TESTES}/{}.titan", modulo.strip_prefix(PREFIXO_DE_TESTE).unwrap_or(modulo))
 }
 
 impl Grafo {
@@ -81,6 +135,12 @@ impl Grafo {
     /// Busca um módulo pelo nome com que os outros o importam.
     pub fn modulo(&self, nome: &str) -> Option<&Modulo> {
         self.modulos.iter().find(|m| m.nome == nome)
+    }
+
+    /// Como as mensagens chamam um módulo: o nome com que se importa, e o
+    /// arquivo num teste (T188), que tem outro nome por dentro.
+    pub fn nome_visivel(&self, modulo: &Modulo) -> String {
+        if self.testes.contains(&modulo.nome) { arquivo_de_teste(&modulo.nome) } else { modulo.nome.clone() }
     }
 
     /// Verdadeiro quando o programa é um arquivo só, sem manifesto — o
@@ -131,6 +191,8 @@ pub enum GrafoError {
     /// Os `import` fecham um ciclo. O caminho vem completo, começando e
     /// terminando no mesmo módulo (`a → b → a`).
     Ciclo { caminho: Vec<String> },
+    /// Um arquivo de `testes/` que não serve de módulo (T188).
+    Teste(String),
 }
 
 impl std::fmt::Display for GrafoError {
@@ -180,6 +242,7 @@ impl std::fmt::Display for GrafoError {
                     caminho.join(" → ")
                 )
             }
+            GrafoError::Teste(mensagem) => f.write_str(mensagem),
         }
     }
 }
@@ -227,6 +290,40 @@ pub fn localizar_manifesto(
     }
 }
 
+/// De onde vem o texto de cada arquivo do programa.
+pub trait Fontes {
+    fn le(&self, caminho: &Path) -> std::io::Result<String>;
+
+    /// O texto a pôr no lugar de um que não se lê (T191): no editor, o de
+    /// antes da linha que o autor está escrevendo.
+    fn antes(&self, _caminho: &Path) -> Option<String> {
+        None
+    }
+}
+
+/// Os arquivos do disco, como o compilador os lê.
+pub struct Disco;
+
+impl Fontes for Disco {
+    fn le(&self, caminho: &Path) -> std::io::Result<String> {
+        std::fs::read_to_string(caminho)
+    }
+}
+
+/// O que um grafo tolerante (T191) deixou para trás.
+#[derive(Debug, Default)]
+pub struct Falhas {
+    pub erros: Vec<GrafoError>,
+    /// Os módulos de que não se sabe tudo: um erro de tipo neles, ou em quem
+    /// os importa, pode ser só consequência do que já está em `erros`.
+    pub quebrados: HashSet<String>,
+    /// Os módulos lidos de [`Fontes::antes`]: as posições não são as do
+    /// texto que o autor está vendo.
+    pub de_antes: HashSet<String>,
+    /// Há erro em `traducoes/`: as chaves não são todas as do programa.
+    pub nas_traducoes: bool,
+}
+
 /// Monta o grafo de um programa.
 ///
 /// Com manifesto, o principal e os módulos declarados são lidos, parseados e
@@ -234,29 +331,203 @@ pub fn localizar_manifesto(
 /// vértice do caminho de arquivo único.
 pub fn resolver(entrada: &Path, manifesto: Option<&Manifesto>) -> Result<Grafo, GrafoError> {
     match manifesto {
-        Some(manifesto) => resolver_com_manifesto(manifesto),
-        None => resolver_arquivo_unico(entrada),
+        Some(manifesto) => resolver_com_manifesto(manifesto, &[], &mut Leitura::do_compilador()),
+        None => resolver_arquivo_unico(entrada, &mut Leitura::do_compilador()),
     }
 }
 
+/// O grafo do `titan testar` (T188): o programa e os módulos de `testes/`.
+pub fn resolver_com_testes(manifesto: &Manifesto) -> Result<Grafo, GrafoError> {
+    resolver_com_manifesto(manifesto, &arquivos_de_teste(manifesto)?, &mut Leitura::do_compilador())
+}
+
+/// O grafo para o editor (T191): o programa, com os `testes/`, e o que deu
+/// errado, em vez da primeira falha. Um módulo que não se lê fica vazio.
+pub fn resolver_tolerante(entrada: &Path, manifesto: Option<&Manifesto>, fontes: &dyn Fontes) -> (Grafo, Falhas) {
+    let mut leitura = Leitura { fontes, falhas: Some(Falhas::default()) };
+    let grafo = match manifesto {
+        Some(manifesto) => {
+            let testes = arquivos_de_teste(manifesto).unwrap_or_else(|e| {
+                leitura.falhas.as_mut().expect("tolerante").erros.push(e);
+                Vec::new()
+            });
+            resolver_com_manifesto(manifesto, &testes, &mut leitura)
+        }
+        None => resolver_arquivo_unico(entrada, &mut leitura),
+    };
+    (grafo.expect("a leitura tolerante guarda as falhas"), leitura.falhas.expect("tolerante"))
+}
+
+/// Como os módulos são lidos: a primeira falha encerra, no compilador, ou
+/// vai para a lista, no editor.
+struct Leitura<'a> {
+    fontes: &'a dyn Fontes,
+    falhas: Option<Falhas>,
+}
+
+impl Leitura<'static> {
+    fn do_compilador() -> Leitura<'static> {
+        Leitura { fontes: &Disco, falhas: None }
+    }
+}
+
+impl Leitura<'_> {
+    /// Encerra com o erro, ou o guarda.
+    fn falha(&mut self, erro: GrafoError) -> Result<(), GrafoError> {
+        match &mut self.falhas {
+            Some(falhas) => {
+                falhas.erros.push(erro);
+                Ok(())
+            }
+            None => Err(erro),
+        }
+    }
+
+    fn quebrou(&mut self, modulo: &str) {
+        if let Some(falhas) = &mut self.falhas {
+            falhas.quebrados.insert(modulo.to_string());
+        }
+    }
+
+    /// Lê, lexa e parseia um módulo, e extrai dele as arestas do grafo.
+    ///
+    /// `multi_modulo` diz se há manifesto. Ele decide duas coisas: se o
+    /// caminho do arquivo entra nas mensagens de erro léxico e sintático (ver
+    /// `CompileError::from`), e se um `import` que não resolve é erro do
+    /// grafo ou fica para o checker (ver [`dependencias_de`]). `ajusta` roda
+    /// entre o parser e a leitura dos `import`.
+    fn modulo(
+        &mut self,
+        nome: &str,
+        caminho: &Path,
+        declarados: &[String],
+        multi_modulo: bool,
+        ajusta: &dyn Fn(&mut ast::Program),
+    ) -> Result<Modulo, GrafoError> {
+        // O que entrou no lugar de um arquivo que não se lê.
+        let mut trocados: HashMap<PathBuf, String> = HashMap::new();
+        loop {
+            let le = |c: &Path| trocados.get(c).map_or_else(|| self.fontes.le(c), |texto| Ok(texto.clone()));
+            let erro = match ler_modulo(nome, caminho, declarados, multi_modulo, ajusta, &le) {
+                Ok((mut modulo, sem_declarar)) => {
+                    for erro in sem_declarar {
+                        self.falha(erro)?;
+                        self.quebrou(nome);
+                    }
+                    if let Some(antes) = trocados.get(caminho)
+                        && let Some(falhas) = &mut self.falhas
+                    {
+                        modulo.fonte.clone_from(antes);
+                        falhas.de_antes.insert(nome.to_string());
+                    }
+                    return Ok(modulo);
+                }
+                Err(erro) => erro,
+            };
+            let culpado = match &erro {
+                GrafoError::Lex { caminho, .. } | GrafoError::Parse { caminho, .. } | GrafoError::Io { caminho, .. } => {
+                    caminho.clone()
+                }
+                _ => caminho.to_path_buf(),
+            };
+            // O texto de antes, uma vez; e um template vazio no lugar do que
+            // ainda não se lê: os outros do módulo continuam valendo.
+            let ja_trocado = trocados.contains_key(&culpado);
+            if !ja_trocado {
+                self.falha(erro)?;
+            }
+            let antes = if ja_trocado { None } else { self.fontes.antes(&culpado) };
+            let no_lugar = match antes {
+                Some(texto) => texto,
+                None if culpado != caminho && trocados.get(&culpado).is_none_or(|t| !t.is_empty()) => String::new(),
+                None => {
+                    self.quebrou(nome);
+                    return Ok(Modulo::vazio(nome, caminho));
+                }
+            };
+            trocados.insert(culpado, no_lugar);
+        }
+    }
+}
+
+/// Os `testes/*.titan` do projeto, em ordem: o nome do arquivo e o caminho.
+/// Sem a pasta, nenhum.
+fn arquivos_de_teste(manifesto: &Manifesto) -> Result<Vec<(String, PathBuf)>, GrafoError> {
+    let pasta = manifesto.diretorio.join(PASTA_DE_TESTES);
+    if !pasta.is_dir() {
+        return Ok(Vec::new());
+    }
+    let io = |caminho: &Path| {
+        let caminho = caminho.to_path_buf();
+        move |source| GrafoError::Io { caminho, source }
+    };
+    let mut achados = Vec::new();
+    for entrada in std::fs::read_dir(&pasta).map_err(io(&pasta))? {
+        let caminho = entrada.map_err(io(&pasta))?.path();
+        if caminho.extension().is_none_or(|e| e != "titan") {
+            continue;
+        }
+        let nome = caminho.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+        // O nome do arquivo é o do módulo: tem de ser um identificador.
+        let identificador = nome.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && nome.chars().next().is_some_and(|c| !c.is_ascii_digit());
+        if !identificador {
+            return Err(GrafoError::Teste(format!(
+                "'{}': o nome do arquivo é o do módulo, e só tem letras sem acento, números e `_`, sem \
+                 começar por número.",
+                caminho.display()
+            )));
+        }
+        let interno = format!("{PREFIXO_DE_TESTE}{nome}");
+        if manifesto.modulo(&interno).is_some() {
+            return Err(GrafoError::Teste(format!(
+                "o módulo '{interno}' do titan.toml tem o nome que '{}' ganha nos testes; renomeie um dos dois.",
+                caminho.display()
+            )));
+        }
+        achados.push((nome, caminho));
+    }
+    achados.sort();
+    Ok(achados)
+}
+
 /// O caminho de sempre: um arquivo, um vértice, nome vindo do stem.
-fn resolver_arquivo_unico(entrada: &Path) -> Result<Grafo, GrafoError> {
+fn resolver_arquivo_unico(entrada: &Path, leitura: &mut Leitura<'_>) -> Result<Grafo, GrafoError> {
     let nome = entrada
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("programa")
         .to_string();
-    let modulo = ler_modulo(&nome, entrada, &[], false)?;
+    let mut modulos = vec![leitura.modulo(&nome, entrada, &[], false, &|_| {})?];
+    // Num arquivo só, o `admin` é sempre erro: a mensagem diz o que falta.
+    if let Err(erro) = poe_admin(&mut modulos, &[], false) {
+        leitura.falha(erro)?;
+        leitura.quebrou(&nome);
+    }
+    if let Err(erro) = confere_usos(&modulos) {
+        leitura.falha(erro)?;
+    }
     Ok(Grafo {
         nome,
-        modulos: vec![modulo],
+        modulos,
         principal: 0,
+        raiz: None,
+        bancos: Vec::new(),
+        sementes: None,
+        limite_de_envio: None,
+        traducoes: Default::default(),
+        oidc: Vec::new(),
+        testes: Vec::new(),
     })
 }
 
 /// O caminho novo: lê o principal e cada módulo declarado, valida os
 /// `import` e ordena.
-fn resolver_com_manifesto(manifesto: &Manifesto) -> Result<Grafo, GrafoError> {
+fn resolver_com_manifesto(
+    manifesto: &Manifesto,
+    testes: &[(String, PathBuf)],
+    leitura: &mut Leitura<'_>,
+) -> Result<Grafo, GrafoError> {
     let declarados: Vec<String> = manifesto
         .nomes_de_modulo()
         .into_iter()
@@ -266,25 +537,64 @@ fn resolver_com_manifesto(manifesto: &Manifesto) -> Result<Grafo, GrafoError> {
     // O principal entra com o nome do pacote, e não com o stem do arquivo:
     // é o nome do programa que o usuário declarou, e usá-lo aqui mantém
     // `pacote.nome` como a única fonte do nome do executável.
-    let mut modulos = vec![ler_modulo(
-        &manifesto.nome,
-        &manifesto.principal,
-        &declarados,
-        true,
-    )?];
+    let mut modulos = vec![leitura.modulo(&manifesto.nome, &manifesto.principal, &declarados, true, &|_| {})?];
     for declarado in &manifesto.modulos {
-        modulos.push(ler_modulo(
-            &declarado.nome,
-            &declarado.caminho,
-            &declarados,
-            true,
-        )?);
+        modulos.push(leitura.modulo(&declarado.nome, &declarado.caminho, &declarados, true, &|_| {})?);
     }
 
     // O principal é o vértice 0 antes da ordenação; depois dela vai para o
     // fim, porque nada o importa (ele não é declarado em `[modulos]`, logo
     // nenhum `import` pode nomeá-lo).
-    let ordem = ordenar(&modulos)?;
+    if let Err(erro) = poe_admin(&mut modulos, &declarados, true) {
+        // Sem um dos módulos, o admin pode não achar o modelo que é dele.
+        if leitura.falhas.as_ref().is_none_or(|f| f.quebrados.is_empty()) {
+            leitura.falha(erro)?;
+        }
+        leitura.quebrou(&manifesto.nome);
+    }
+    // T188: os testes importam os módulos do programa e uns aos outros. O
+    // `import apoio` de um teste é o `testes/apoio.titan`, a não ser que o
+    // programa tenha um módulo com esse nome: é o que se está testando.
+    let dos_testes: Vec<String> = testes.iter().map(|(n, _)| format!("{PREFIXO_DE_TESTE}{n}")).collect();
+    let conhecidos = [declarados.as_slice(), &dos_testes].concat();
+    for ((_, caminho), interno) in testes.iter().zip(&dos_testes) {
+        let ajusta = |programa: &mut ast::Program| {
+            for node in programa {
+                if let TopLevel::TopLevelImport { modname, .. } = node
+                    && !declarados.contains(modname)
+                    && testes.iter().any(|(n, _)| n == modname)
+                {
+                    *modname = format!("{PREFIXO_DE_TESTE}{modname}");
+                }
+            }
+        };
+        modulos.push(leitura.modulo(interno, caminho, &conhecidos, true, &ajusta)?);
+    }
+    if let Err(erro) = confere_usos(&modulos) {
+        leitura.falha(erro)?;
+    }
+    let ordem = loop {
+        let erro = match ordenar(&modulos) {
+            Ok(ordem) => break ordem,
+            Err(erro) => erro,
+        };
+        // No editor, o ciclo se desfaz para o resto continuar valendo: sai o
+        // último `import` dele.
+        let GrafoError::Ciclo { caminho } = &erro else {
+            return Err(erro);
+        };
+        let no_ciclo = caminho.clone();
+        leitura.falha(erro)?;
+        let [.., ultimo, primeiro] = no_ciclo.as_slice() else {
+            unreachable!("um ciclo começa e termina no mesmo módulo");
+        };
+        for m in modulos.iter_mut().filter(|m| m.nome == *ultimo) {
+            m.dependencias.retain(|d| d != primeiro);
+        }
+        for nome in &no_ciclo {
+            leitura.quebrou(nome);
+        }
+    };
     let modulos = reordenar(modulos, &ordem);
     let principal = modulos
         .iter()
@@ -295,22 +605,61 @@ fn resolver_com_manifesto(manifesto: &Manifesto) -> Result<Grafo, GrafoError> {
         nome: manifesto.nome.clone(),
         modulos,
         principal,
+        raiz: Some(manifesto.diretorio.clone()),
+        bancos: manifesto.bancos.clone(),
+        sementes: manifesto.sementes.clone(),
+        limite_de_envio: manifesto.limite_de_envio,
+        traducoes: Default::default(),
+        oidc: manifesto.oidc.clone(),
+        testes: dos_testes,
     })
 }
 
-/// Lê, lexa e parseia um módulo, e extrai dele as arestas do grafo.
-///
-/// `multi_modulo` diz se há manifesto. Ele decide duas coisas: se o caminho
-/// do arquivo entra nas mensagens de erro léxico e sintático (ver
-/// `CompileError::from`), e se um `import` que não resolve é erro do grafo
-/// ou fica para o checker (ver [`dependencias_de`]).
+/// Um componente que liga eventos, usado dentro de outro template sem
+/// `carregar` (T140), não tem raiz própria no navegador: os eventos dele
+/// iriam para quem o contém, ou para lugar nenhum numa página sem telas.
+/// Precisa ser ilha. A conferência espera todos os módulos lidos, porque o
+/// componente pode ser de outro módulo.
+fn confere_usos(modulos: &[Modulo]) -> Result<(), GrafoError> {
+    let interativos: std::collections::HashSet<(&str, &str)> = modulos
+        .iter()
+        .flat_map(|m| {
+            m.programa.iter().filter_map(move |t| match t {
+                ast::TopLevel::TopLevelComponente(c) if c.interativo => Some((m.nome.as_str(), c.nome.as_str())),
+                _ => None,
+            })
+        })
+        .collect();
+    for uso in modulos.iter().flat_map(|m| &m.usos) {
+        if !uso.ilha && interativos.contains(&(uso.modulo.as_str(), uso.nome.as_str())) {
+            return Err(GrafoError::Parse {
+                caminho: uso.template.clone(),
+                source: parser::ParseError {
+                    loc: uso.loc,
+                    message: format!(
+                        "o componente `<{}>` responde a eventos, e dentro de outro template ele só \
+                         funciona como ilha, com raiz própria no navegador: acrescente \
+                         `carregar=\"imediato\"` (ou `\"visivel\"`, `\"ocioso\"`, `\"interacao\"`).",
+                        uso.nome
+                    ),
+                },
+                multi_modulo: true,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// O módulo, e os `import` dele que não resolvem.
 fn ler_modulo(
     nome: &str,
     caminho: &Path,
     declarados: &[String],
     multi_modulo: bool,
-) -> Result<Modulo, GrafoError> {
-    let fonte = std::fs::read_to_string(caminho).map_err(|source| GrafoError::Io {
+    ajusta: &dyn Fn(&mut ast::Program),
+    le: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<(Modulo, Vec<GrafoError>), GrafoError> {
+    let fonte = le(caminho).map_err(|source| GrafoError::Io {
         caminho: caminho.to_path_buf(),
         source,
     })?;
@@ -319,20 +668,99 @@ fn ler_modulo(
         source,
         multi_modulo,
     })?;
-    let programa = parser::parse(&tokens).map_err(|source| GrafoError::Parse {
+    let mut programa = parser::parse(&tokens).map_err(|source| GrafoError::Parse {
         caminho: caminho.to_path_buf(),
         source,
         multi_modulo,
     })?;
-    let dependencias = dependencias_de(nome, &programa, declarados, multi_modulo)?;
+    ajusta(&mut programa);
+    // Os templates dos componentes (T136) viram métodos comuns aqui, onde o
+    // caminho do módulo é conhecido. O erro sai sempre com o caminho do
+    // arquivo: o `.html` não é o `.titan` que o usuário compilou.
+    let lidos = crate::visao::expande_com(&mut programa, caminho, nome, le).map_err(|e| GrafoError::Parse {
+        caminho: e.caminho,
+        source: e.erro,
+        multi_modulo: true,
+    })?;
+    let (dependencias, sem_declarar) = dependencias_de(nome, &programa, declarados, multi_modulo);
 
-    Ok(Modulo {
-        nome: nome.to_string(),
+    Ok((
+        Modulo {
+            templates: lidos.caminhos,
+            usos: lidos.usos,
+            estilos: lidos.estilos,
+            nome: nome.to_string(),
+            caminho: caminho.to_path_buf(),
+            fonte,
+            programa,
+            dependencias,
+            gerado: Vec::new(),
+        },
+        sem_declarar,
+    ))
+}
+
+/// O admin (T182): se o principal declara `admin "/x" -> f`, escreve o
+/// módulo gerado, troca o item pelas rotas dele e o põe entre os módulos.
+/// O principal é o primeiro da lista.
+fn poe_admin(modulos: &mut Vec<Modulo>, declarados: &[String], multi_modulo: bool) -> Result<(), GrafoError> {
+    let gerado = {
+        let lidos: Vec<crate::admin::Lido<'_>> = modulos.iter().map(|m| (m.nome.as_str(), &m.programa)).collect();
+        crate::admin::gera(&lidos, 0).map_err(|e| GrafoError::Parse {
+            caminho: modulos[0].caminho.clone(),
+            source: parser::ParseError { message: e.mensagem, loc: e.loc },
+            multi_modulo,
+        })?
+    };
+    let Some(gerado) = gerado else {
+        return Ok(());
+    };
+    let nome = crate::admin::MODULO;
+    // O caminho não existe no disco: é o que aparece num erro do gerado,
+    // que seria defeito do compilador.
+    let caminho = PathBuf::from(format!("<{nome}>")).join(format!("{nome}.titan"));
+    let falha = |caminho: &Path, source: parser::ParseError| GrafoError::Parse {
         caminho: caminho.to_path_buf(),
-        fonte,
+        source,
+        multi_modulo: true,
+    };
+    let tokens = lexer::lex(&gerado.fonte).map_err(|source| GrafoError::Lex {
+        caminho: caminho.clone(),
+        source,
+        multi_modulo: true,
+    })?;
+    let mut programa = parser::parse(&tokens).map_err(|e| falha(&caminho, e))?;
+    gerado.poe_regras(&mut programa);
+    let le = |pedido: &Path| {
+        gerado
+            .templates
+            .iter()
+            .find(|(n, _)| pedido.file_name().is_some_and(|p| p == n.as_str()))
+            .map(|(_, t)| t.clone())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+    };
+    let lidos = crate::visao::expande_com(&mut programa, &caminho, nome, &le)
+        .map_err(|e| falha(&e.caminho, e.erro))?;
+    let (dependencias, _) = dependencias_de(nome, &programa, declarados, true);
+    let principal = &mut modulos[0];
+    gerado.troca(&mut principal.programa).map_err(|e| falha(&caminho, e))?;
+    principal.dependencias.push(nome.to_string());
+    let mut estilos = lidos.estilos;
+    estilos.push(gerado.css.clone());
+    let mut arquivos = gerado.templates;
+    arquivos.push((format!("{nome}.titan"), gerado.fonte.clone()));
+    modulos.push(Modulo {
+        nome: nome.to_string(),
+        caminho,
+        fonte: gerado.fonte,
         programa,
+        templates: lidos.caminhos,
+        usos: lidos.usos,
+        estilos,
         dependencias,
-    })
+        gerado: arquivos,
+    });
+    Ok(())
 }
 
 /// Extrai de um programa os nomes dos **módulos de usuário** que ele
@@ -360,7 +788,8 @@ fn dependencias_de(
     programa: &ast::Program,
     declarados: &[String],
     multi_modulo: bool,
-) -> Result<Vec<String>, GrafoError> {
+) -> (Vec<String>, Vec<GrafoError>) {
+    let mut sem_declarar = Vec::new();
     let mut vistos = HashSet::new();
     let mut dependencias = Vec::new();
 
@@ -372,22 +801,25 @@ fn dependencias_de(
             continue;
         }
         if !declarados.iter().any(|d| d == modname) {
-            if !multi_modulo {
-                continue;
+            if multi_modulo {
+                // Num teste (T188), os nomes de dentro não são os que o autor
+                // escreve.
+                let de_teste = de.starts_with(PREFIXO_DE_TESTE);
+                sem_declarar.push(GrafoError::ModuloNaoDeclarado {
+                    de: if de_teste { arquivo_de_teste(de) } else { de.to_string() },
+                    nome: modname.clone(),
+                    loc: *loc,
+                    declarados: declarados.iter().filter(|d| !d.starts_with(PREFIXO_DE_TESTE)).cloned().collect(),
+                });
             }
-            return Err(GrafoError::ModuloNaoDeclarado {
-                de: de.to_string(),
-                nome: modname.clone(),
-                loc: *loc,
-                declarados: declarados.to_vec(),
-            });
+            continue;
         }
         if vistos.insert(modname.clone()) {
             dependencias.push(modname.clone());
         }
     }
 
-    Ok(dependencias)
+    (dependencias, sem_declarar)
 }
 
 /// Ordena os módulos topologicamente, devolvendo os índices na ordem em que
@@ -495,7 +927,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).expect("cria diretório temporário de teste");
         for (nome, conteudo) in arquivos {
-            std::fs::write(dir.join(nome), conteudo).expect("escreve arquivo do cenário");
+            let caminho = dir.join(nome);
+            std::fs::create_dir_all(caminho.parent().expect("dentro do cenário")).expect("cria a pasta do arquivo");
+            std::fs::write(caminho, conteudo).expect("escreve arquivo do cenário");
         }
         dir
     }
@@ -914,5 +1348,36 @@ mod tests {
 
         assert_eq!(grafo.nome, "prog");
         assert_eq!(grafo.principal().nome, "prog");
+    }
+
+    #[test]
+    fn t188_os_testes_entram_com_outro_nome_e_so_quando_pedidos() {
+        let dir = cenario(
+            "testes",
+            &[
+                (
+                    "titan.toml",
+                    "[pacote]\nnome = \"app\"\nprincipal = \"app.titan\"\n\n[modulos]\ngastos = \"gastos.titan\"\n",
+                ),
+                ("app.titan", "function main(args: {string}): integer\n    return 0\nend\n"),
+                ("gastos.titan", "function f(): integer\n    return 1\nend\n"),
+                // `gastos` é o do programa, e `apoio`, o de `testes/`.
+                ("testes/gastos.titan", "import gastos\nimport apoio\nfunction teste_f()\nend\n"),
+                ("testes/apoio.titan", "import gastos\n"),
+                ("testes/leia.md", "não é um módulo"),
+            ],
+        );
+        let manifesto = manifesto::carregar(&dir).expect("manifesto");
+        let comum = resolver(Path::new(""), Some(&manifesto)).expect("grafo");
+        assert!(comum.testes.is_empty() && comum.modulos.len() == 2);
+
+        let g = resolver_com_testes(&manifesto).expect("grafo com testes");
+        assert_eq!(g.testes, ["testes_apoio", "testes_gastos"]);
+        assert_eq!(g.principal().nome, "app");
+        let t = g.modulo("testes_gastos").expect("o módulo do teste");
+        assert_eq!(t.dependencias, ["gastos", "testes_apoio"]);
+        assert_eq!(g.nome_visivel(t), "testes/gastos.titan");
+        assert_eq!(g.nome_visivel(g.modulo("gastos").expect("o do programa")), "gastos");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

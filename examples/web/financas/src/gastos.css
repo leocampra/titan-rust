@@ -1,0 +1,22 @@
+.recurso { margin: 0 auto; padding: 1.25rem; background: var(--superficie); border: 1px solid var(--linha); border-radius: 12px; }
+.recurso table { width: 100%; border-collapse: collapse; }
+.recurso th, .recurso td { padding: 0.5rem; text-align: left; border-bottom: 1px solid var(--linha); }
+.recurso dt { font-weight: 600; }
+.recurso dd { margin: 0 0 0.8rem; }
+.recurso .texto { white-space: pre-wrap; }
+.recurso form { display: grid; gap: 0.4rem; max-width: 30rem; }
+.recurso label { font-weight: 600; margin-top: 0.4rem; }
+.recurso .caixa { font-weight: normal; display: flex; gap: 0.4rem; align-items: center; }
+.recurso input, .recurso select, .recurso textarea { padding: 0.5rem; font: inherit; color: var(--tinta); background: var(--superficie); border: 1px solid #8a8a8a; border-radius: 0.3rem; }
+.recurso [aria-invalid="true"] { border-color: var(--perigo); }
+.recurso h1 { margin: 0 0 1rem; font-size: 1.5rem; }
+.recurso a { color: var(--destaque); }
+.recurso button, .recurso .botao { display: inline-block; padding: 0.5rem 1rem; font: inherit; color: var(--superficie); background: var(--destaque); border: 0; border-radius: 6px; text-decoration: none; cursor: pointer; }
+.recurso .perigo { background: var(--perigo); }
+.recurso .aviso { padding: 0.6rem; background: var(--aviso); border-radius: 0.3rem; }
+.recurso .paginas { display: flex; gap: 1rem; margin: 1rem 0; }
+.recurso .numero { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.recurso .dica { margin: 0; color: var(--tinta-2); font-size: 0.875rem; }
+.recurso .rolagem { overflow-x: auto; }
+.titan-erro { color: var(--perigo); font-size: 0.875rem; }
+.recurso .acoes { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; }

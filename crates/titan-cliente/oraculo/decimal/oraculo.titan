@@ -1,0 +1,91 @@
+-- T146: o oráculo do decimal. Valores pseudoaleatórios (Park-Miller, que
+-- cabe no integer exato do JS) passam pelas mesmas contas no binário Rust e
+-- no Node; a saída tem de ser idêntica.
+import decimal
+import json
+
+record Caixa
+    valor: decimal
+    talvez: decimal?
+end
+
+local semente = 42
+
+function proximo(n: integer): integer
+    semente = (semente * 48271) % 2147483647
+    return semente % n
+end
+
+function digitos(n: integer): string
+    local s = ""
+    for i = 1, n do
+        s = s .. proximo(10)
+    end
+    return s
+end
+
+function texto_aleatorio(max_inteira: integer, max_fracao: integer): string
+    local s = ""
+    if proximo(3) == 0 then
+        s = "-"
+    end
+    s = s .. digitos(1 + proximo(max_inteira))
+    local f = proximo(max_fracao + 1)
+    if f > 0 then
+        s = s .. "." .. digitos(f)
+    end
+    return s
+end
+
+function aleatorio(): decimal
+    local d? = decimal.de_texto(texto_aleatorio(10, 6))
+    if d ~= nil then
+        return d
+    end
+    return 0
+end
+
+function sim(b: boolean): string
+    if b then
+        return "s"
+    end
+    return "n"
+end
+
+function main(args: {string}): integer
+    for i = 1, 3000 do
+        local a = aleatorio()
+        local b = aleatorio()
+        local k = proximo(7)
+        local linha = a .. " " .. b .. " | " .. (a + b) .. " " .. (a - b) .. " " .. (a * b)
+        linha = linha .. " " .. (-a) .. " " .. sim(a < b) .. sim(a == b) .. sim(a >= b)
+        linha = linha .. " | " .. decimal.arredonda(a, k) .. " " .. decimal.formata(b, k, ",", ".")
+        if b ~= 0 then
+            linha = linha .. " | " .. decimal.divide(a, b, k)
+        end
+        linha = linha .. " | " .. (a as float) .. " " .. (a + 7) .. " " .. sim(a > 3)
+        local c: Caixa = {valor = a, talvez = b}
+        local volta = json.decodifica(json.codifica(c)) as Caixa
+        linha = linha .. " | " .. json.codifica(volta) .. sim(volta.valor == a)
+        local t = texto_aleatorio(3, 3)
+        if proximo(4) == 0 then
+            t = t .. "x"
+        end
+        local lido? = decimal.de_texto(t)
+        if lido ~= nil then
+            linha = linha .. " | " .. lido
+        else
+            linha = linha .. " | ?" .. t
+        end
+        print(linha)
+    end
+    -- Escalas grandes: o produto passa de 28 casas e perde os zeros ou
+    -- arredonda; a divisão e o arredondamento nos empates.
+    local muito: decimal = 0.00000000000000000005
+    local pouco: decimal = 0.0000000005
+    print("" .. (muito * pouco) .. " " .. (muito * 100) .. " " .. (pouco * pouco))
+    local metade: decimal = 2.5
+    print(decimal.arredonda(metade, 0) .. " " .. decimal.arredonda(-metade, 0) .. " " .. decimal.arredonda(3.5, 0))
+    print(decimal.divide(1, 8, 2) .. " " .. decimal.divide(3, 8, 2) .. " " .. decimal.divide(-10, 4, 0))
+    return 0
+end

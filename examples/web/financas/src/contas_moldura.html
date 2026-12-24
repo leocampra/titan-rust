@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>{titulo} · Finanças</title>
+<link rel="icon" href="/publico/icone.svg">
+</head>
+<body>
+<header class="topo">
+  <a class="marca" href={rota("inicio")}><img src="/publico/icone.svg" alt="" width="28" height="28"> Finanças</a>
+  <nav aria-label="Principal">
+    <a href={rota("painel.mostra")}>Painel</a>
+    <a href={rota("gastos.lista")}>Gastos</a>
+    <a href={rota("ganhos.lista")}>Ganhos</a>
+    <a href={rota("categorias.lista")}>Categorias</a>
+    <a href={rota("contas.conta")}>Conta</a>
+  </nav>
+</header>
+<main>{@filhos}</main>
+</body>
+</html>

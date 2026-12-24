@@ -1,0 +1,105 @@
+-- O controlador do recurso: as tarefas ficam numa variável de módulo (o
+-- estado do servidor). Cada requisição que mexe nele roda sozinha, e um
+-- erro no meio devolve o estado ao que era antes dela.
+import modelos
+
+local proximo: integer = 1
+local tarefas: {modelos.Tarefa} = {}
+
+function lista(filtro: modelos.Filtro): {modelos.Tarefa}
+    local saida: {modelos.Tarefa} = {}
+    local feita? = filtro.feita
+    local etiqueta? = filtro.etiqueta
+    for t in tarefas do
+        local entra = true
+        if feita ~= nil then
+            entra = t.feita == feita
+        end
+        if entra and etiqueta ~= nil then
+            entra = false
+            for e in t.etiquetas do
+                if e == etiqueta then
+                    entra = true
+                end
+            end
+        end
+        if entra and #saida < filtro.limite then
+            saida[#saida + 1] = t
+        end
+    end
+    return saida
+end
+
+function mostra(id: integer): modelos.Tarefa?
+    for t in tarefas do
+        if t.id == id then
+            return t
+        end
+    end
+    return nil
+end
+
+function cria(nova: modelos.NovaTarefa): modelos.Tarefa
+    local prioridade = modelos.Normal
+    local escolhida? = nova.prioridade
+    if escolhida ~= nil then
+        prioridade = escolhida
+    end
+    local t: modelos.Tarefa = {
+        id = proximo,
+        titulo = nova.titulo,
+        feita = nova.feita,
+        prioridade = prioridade,
+        etiquetas = nova.etiquetas
+    }
+    proximo = proximo + 1
+    tarefas[#tarefas + 1] = t
+    return t
+end
+
+function atualiza(id: integer, dados: modelos.NovaTarefa): modelos.Tarefa?
+    for i = 1, #tarefas do
+        if tarefas[i].id == id then
+            tarefas[i].titulo = dados.titulo
+            tarefas[i].feita = dados.feita
+            tarefas[i].etiquetas = dados.etiquetas
+            local escolhida? = dados.prioridade
+            if escolhida ~= nil then
+                tarefas[i].prioridade = escolhida
+            end
+            return tarefas[i]
+        end
+    end
+    return nil
+end
+
+function remove(id: integer)
+    local resto: {modelos.Tarefa} = {}
+    for t in tarefas do
+        if t.id ~= id then
+            resto[#resto + 1] = t
+        end
+    end
+    tarefas = resto
+end
+
+function resumo(): modelos.Resumo
+    local feitas = 0
+    for t in tarefas do
+        if t.feita then
+            feitas = feitas + 1
+        end
+    end
+    return {total = #tarefas, feitas = feitas, pendentes = #tarefas - feitas}
+end
+
+-- Apaga tudo e falha no meio: o servidor responde 500 e as tarefas voltam.
+function falha_no_meio(n: integer): integer
+    tarefas = {}
+    return tarefas[n].id
+end
+
+function zera()
+    tarefas = {}
+    proximo = 1
+end

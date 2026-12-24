@@ -1,0 +1,8 @@
+<ui.Moldura titulo={titulo}>
+  <section class="erro">
+    <p class="codigo">Erro {status}</p>
+    <h1>{titulo}</h1>
+    {#se status == 404}<p>O endereço que você abriu não existe nesta loja.</p>{:senao se status >= 500}<p>Algo deu errado aqui do nosso lado. Se for pedir ajuda, informe o código <code>{id}</code>.</p>{:senao}<p>{mensagem}</p>{/se}
+    <p><a class="voltar" href={rota("inicio")}>Ver os produtos</a></p>
+  </section>
+</ui.Moldura>

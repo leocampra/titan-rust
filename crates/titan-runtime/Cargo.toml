@@ -5,3 +5,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+[features]
+# T116: o executor de `main` assíncrona. Desligado por padrão — programa sem
+# efeito assíncrono não compila o tokio.
+assincrono = ["dep:tokio"]
+# T118: `formato "regex"` nas regras de validação. Desligado por padrão.
+regex = ["dep:regex"]
+# T146: o `decimal` em JSON (string canônica). Quem liga é o `titan-json`.
+serde = ["dep:serde"]
+
+[dependencies]
+tokio = { version = "1", default-features = false, features = ["rt"], optional = true }
+regex = { version = "1", optional = true }
+serde = { version = "1", optional = true }

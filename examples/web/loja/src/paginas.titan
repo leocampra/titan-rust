@@ -1,0 +1,51 @@
+-- As páginas SSR comuns: o servidor desenha, e o navegador não recebe
+-- módulo nenhum para elas. Navegar de uma tela para cá recarrega a página.
+import ui
+import catalogo
+
+componente Sobre
+    prop versao: string
+    visao "sobre.html"
+    estilo "sobre.css"
+end
+
+-- A página de erro (T166), de `erro -> paginas.erro` nas rotas web: o 404
+-- de um endereço que não existe, o 403 de um envio de fora, o 500 com o
+-- código para pedir ajuda. Quem pede JSON, e as `rotas api`, recebem o
+-- erro em JSON como antes.
+componente PaginaDeErro
+    prop status: integer
+    prop titulo: string
+    prop mensagem: string
+    prop id: string
+    visao "erro.html"
+    estilo "erro.css"
+end
+
+-- Só com o status, a mensagem e o id: a página responde também quando o
+-- banco ou a sessão falharam, e por isso não pode usá-los.
+function erro(status: integer, mensagem: string, id: string): PaginaDeErro
+    local titulo = "Algo deu errado"
+    if status == 404 then
+        titulo = "Página não encontrada"
+    elseif status == 403 then
+        titulo = "Acesso negado"
+    elseif status == 413 then
+        titulo = "Envio grande demais"
+    elseif status >= 500 then
+        titulo = "Erro no servidor"
+    end
+    return {status = status, titulo = titulo, mensagem = mensagem, id = id}
+end
+
+-- O formulário de avaliação (T168): uma página SSR, e não um pedaço da
+-- tela do detalhe, porque um formulário que altera dados não vai ao
+-- navegador como componente (D1). O `formulario.js` a aprimora: com
+-- JavaScript, os erros aparecem sem recarregar.
+componente Avaliar
+    prop produto: catalogo.Produto
+    -- O nome de quem entrou na conta, ou vazio.
+    prop quem: string
+    visao "avaliar.html"
+    estilo "avaliar.css"
+end

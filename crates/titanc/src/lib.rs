@@ -9,14 +9,25 @@
 // `StatCall`, ...) de propósito, para que o Titan original continue servindo
 // de referência viva — ver PRD.md, tarefa T1.
 #[allow(clippy::enum_variant_names)]
+pub mod admin;
 pub mod ast;
 pub mod builtins;
 pub mod capabilities;
 pub mod checker;
 pub mod codegen;
 pub mod driver;
+pub mod editor;
+pub mod efeitos;
 pub mod grafo;
+pub mod inventario;
+pub mod js;
 pub mod lexer;
 pub mod manifesto;
+pub mod migracoes;
 pub mod parser;
+pub mod regras;
+pub mod traducoes;
 pub mod types;
+pub mod dist;
+pub mod estilo;
+pub mod visao;

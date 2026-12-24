@@ -75,3 +75,65 @@ fn tamanho_conta_bytes_como_o_operador_length() {
     // caracteres.
     assert_eq!(titan_texto::tamanho("á"), 2);
 }
+
+/// T173: os mesmos casos de `titan-cliente/test/texto.test.js`.
+#[test]
+fn minusculas_maiusculas_e_apara() {
+    assert_eq!(titan_texto::minusculas("  Ana@Exemplo.COM "), "  ana@exemplo.com ");
+    assert_eq!(titan_texto::minusculas("ΟΔΟΣ"), "οδος");
+    assert_eq!(titan_texto::minusculas("ÁÉÎÕÜÇ"), "áéîõüç");
+    assert_eq!(titan_texto::maiusculas("straße"), "STRASSE");
+    assert_eq!(titan_texto::maiusculas("ação"), "AÇÃO");
+    assert_eq!(titan_texto::apara("\u{a0}\t ana \n\u{2003}"), "ana");
+    assert_eq!(titan_texto::apara("   "), "");
+    assert_eq!(titan_texto::apara("a b"), "a b");
+}
+
+#[test]
+fn contem_comeca_e_termina() {
+    assert!(titan_texto::contem("padaria da esquina", "da esq"));
+    assert!(titan_texto::contem("abc", ""));
+    assert!(!titan_texto::contem("abc", "B"));
+    assert!(titan_texto::comeca_com("abc", "ab") && !titan_texto::comeca_com("abc", "bc"));
+    assert!(titan_texto::termina_com("abc", "bc") && !titan_texto::termina_com("abc", "ab"));
+}
+
+#[test]
+fn troca_divide_e_junta() {
+    assert_eq!(titan_texto::troca("a.b.c", ".", ", "), "a, b, c");
+    assert_eq!(titan_texto::troca("aaa", "aa", "b"), "ba");
+    assert_eq!(titan_texto::troca("abc", "", "x"), "abc");
+    assert_eq!(titan_texto::troca("a", "a", "$&"), "$&");
+    assert_eq!(titan_texto::divide("a,,b,", ","), ["a", "", "b", ""]);
+    assert_eq!(titan_texto::divide("", ","), [""]);
+    assert!(titan_texto::divide_checked("abc", "").unwrap_err().contains("separador"));
+    assert_eq!(titan_texto::junta(&["a".to_string(), String::new(), "b".to_string()], ", "), "a, , b");
+    assert_eq!(titan_texto::junta(&[], ","), "");
+}
+
+#[test]
+fn sem_acentos_tira_so_os_acentos() {
+    assert_eq!(titan_texto::sem_acentos("São João, AÇÚCAR e pingüim"), "Sao Joao, ACUCAR e pinguim");
+    assert_eq!(titan_texto::sem_acentos("Sa\u{303}o"), "Sao");
+    assert_eq!(titan_texto::sem_acentos("Łódź Århus ıİ"), "Lodz Arhus iI");
+    assert_eq!(titan_texto::sem_acentos("ß 日本 😀 Ω"), "ß 日本 😀 Ω");
+}
+
+/// O navegador usa a mesma tabela: cada linha daqui está no `texto.js`.
+#[test]
+fn a_tabela_e_a_do_javascript() {
+    let raiz = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    let rust = std::fs::read_to_string(format!("{raiz}/titan-texto/src/lib.rs")).expect("lê o lib.rs");
+    let js = std::fs::read_to_string(format!("{raiz}/titan-cliente/js/texto.js")).expect("lê o texto.js");
+    let linhas = |fonte: &str, abre: &str, fecha: &str| -> Vec<String> {
+        fonte
+            .lines()
+            .map(str::trim)
+            .filter_map(|l| l.strip_prefix(abre)?.strip_suffix(fecha))
+            .map(|l| l.replace(['\'', '"'], ""))
+            .collect()
+    };
+    let daqui = linhas(&rust, "('", "\"),");
+    assert_eq!(daqui.len(), 38);
+    assert_eq!(daqui, linhas(&js, "[\"", "\"],"));
+}

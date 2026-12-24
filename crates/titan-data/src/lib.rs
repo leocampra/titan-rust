@@ -12,6 +12,9 @@
 
 use polars::prelude::*;
 
+#[cfg(feature = "gpu")]
+pub mod gpu;
+
 /// Tipo opaco `data.DataFrame`: o programa Titan carrega e passa adiante,
 /// mas não inspeciona os campos. Precisa de `Clone` porque `Type::Opaque`
 /// entra em `is_composite` (decisão 8 do PRD.md) e herda `clone()` na
@@ -22,8 +25,9 @@ pub struct DataFrame(polars::frame::DataFrame);
 /// Aborta a execução com uma mensagem em português, sem `panic!` cru — a
 /// única forma de erro fatal em tempo de execução do Titan.
 fn abortar(msg: &str) -> ! {
-    eprintln!("{msg}");
-    std::process::exit(1);
+    // O `titan-runtime` decide: encerrar o processo ou, no servidor, falhar
+    // só a requisição (T127).
+    titan_runtime::abortar(msg)
 }
 
 /// Lê um CSV em `caminho`, com cabeçalho, devolvendo o erro em português em
@@ -106,9 +110,21 @@ pub fn coluna_float(df: &mut DataFrame, nome: &str) -> Vec<f64> {
     }
 }
 
+/// Com a feature `gpu`, tenta a agregação pelo executor de GPU; `None`
+/// devolve a decisão ao caminho da CPU (veja `gpu.rs`). Sem a feature, é
+/// sempre `None`.
+#[cfg(feature = "gpu")]
+fn pela_gpu(df: &DataFrame, nome: &str, agregacao: gpu::Agregacao) -> Result<Option<f64>, String> {
+    gpu::agregar(&df.0, nome, agregacao, gpu::motor()?)
+}
+
 /// Soma `nome`, devolvendo o erro em português em vez de abortar. Base para
 /// [`soma`]. Agregações devolvem sempre `f64` (decisão 9 do PRD.md).
 pub fn soma_checked(df: &mut DataFrame, nome: &str) -> Result<f64, String> {
+    #[cfg(feature = "gpu")]
+    if let Some(v) = pela_gpu(df, nome, gpu::Agregacao::Soma)? {
+        return Ok(v);
+    }
     let coluna = buscar_coluna(df, nome)?;
     coluna
         .sum_reduce()
@@ -130,9 +146,14 @@ pub fn soma(df: &mut DataFrame, nome: &str) -> f64 {
 /// Média de `nome`, devolvendo o erro em português em vez de abortar. Base
 /// para [`media`].
 pub fn media_checked(df: &mut DataFrame, nome: &str) -> Result<f64, String> {
+    #[cfg(feature = "gpu")]
+    if let Some(v) = pela_gpu(df, nome, gpu::Agregacao::Media)? {
+        return Ok(v);
+    }
     let coluna = buscar_coluna(df, nome)?;
     coluna
         .mean_reduce()
+        .map_err(|_| format!("não foi possível calcular a média da coluna '{nome}'"))?
         .value()
         .try_extract::<f64>()
         .map_err(|_| format!("coluna '{nome}' não é numérica"))
@@ -150,6 +171,10 @@ pub fn media(df: &mut DataFrame, nome: &str) -> f64 {
 /// Mínimo de `nome`, devolvendo o erro em português em vez de abortar. Base
 /// para [`minimo`].
 pub fn minimo_checked(df: &mut DataFrame, nome: &str) -> Result<f64, String> {
+    #[cfg(feature = "gpu")]
+    if let Some(v) = pela_gpu(df, nome, gpu::Agregacao::Minimo)? {
+        return Ok(v);
+    }
     let coluna = buscar_coluna(df, nome)?;
     coluna
         .min_reduce()
@@ -171,6 +196,10 @@ pub fn minimo(df: &mut DataFrame, nome: &str) -> f64 {
 /// Máximo de `nome`, devolvendo o erro em português em vez de abortar. Base
 /// para [`maximo`].
 pub fn maximo_checked(df: &mut DataFrame, nome: &str) -> Result<f64, String> {
+    #[cfg(feature = "gpu")]
+    if let Some(v) = pela_gpu(df, nome, gpu::Agregacao::Maximo)? {
+        return Ok(v);
+    }
     let coluna = buscar_coluna(df, nome)?;
     coluna
         .max_reduce()

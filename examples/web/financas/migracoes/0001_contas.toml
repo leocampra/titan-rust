@@ -1,0 +1,50 @@
+# Migração 0001_contas, gerada por `titan migracao criar`.
+# `aplicar` roda as operações de cima para baixo; `reverter` desfaz de
+# baixo para cima, pela inversa de cada uma.
+
+[[operacao]]
+criar_tabela = "grupo"
+colunas = [
+    { nome = "id", tipo = "id" },
+    { nome = "nome", tipo = "texto", maximo = 60 },
+]
+
+[[operacao]]
+criar_tabela = "concessao"
+colunas = [
+    { nome = "id", tipo = "id" },
+    { nome = "grupo_id", tipo = "inteiro", referencia = "grupo" },
+    { nome = "permissao", tipo = "enum" },
+]
+
+[[operacao]]
+criar_tabela = "usuario"
+colunas = [
+    { nome = "id", tipo = "id" },
+    { nome = "nome", tipo = "texto", maximo = 80 },
+    { nome = "email", tipo = "texto", maximo = 254 },
+    { nome = "email_confirmado", tipo = "booleano" },
+    { nome = "senha_resumo", tipo = "texto" },
+    { nome = "versao_da_sessao", tipo = "inteiro" },
+    { nome = "criado_em", tipo = "data_hora" },
+]
+
+[[operacao]]
+criar_tabela = "grupo_usuario"
+colunas = [
+    { nome = "grupo_id", tipo = "inteiro", referencia = "grupo" },
+    { nome = "usuario_id", tipo = "inteiro", referencia = "usuario" },
+]
+chave = ["grupo_id", "usuario_id"]
+
+[[operacao]]
+criar_indice = "uq_grupo_nome"
+tabela = "grupo"
+colunas = ["nome"]
+unico = true
+
+[[operacao]]
+criar_indice = "uq_usuario_email"
+tabela = "usuario"
+colunas = ["email"]
+unico = true

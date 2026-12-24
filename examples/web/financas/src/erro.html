@@ -1,0 +1,7 @@
+<contas.Moldura titulo={titulo}>
+<section class="conta">
+  <h1>{titulo}</h1>
+  {#se status == 404}<p>Este endereço não existe, ou o registro não é seu.</p>{:senao se status >= 500}<p>O defeito é nosso, e nada do que você enviou foi gravado. Se for pedir ajuda, informe o código <code>{id}</code>.</p>{:senao}<p>{mensagem}</p>{/se}
+  <p><a href={rota("inicio")}>Voltar ao painel</a></p>
+</section>
+</contas.Moldura>

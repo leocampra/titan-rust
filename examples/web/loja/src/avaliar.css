@@ -1,0 +1,60 @@
+.trilha {
+  color: #6b6b66;
+  font-size: 0.875rem;
+
+  & a {
+    color: inherit;
+  }
+}
+
+.avaliacao {
+  display: grid;
+  gap: 0.35rem;
+  max-width: 32rem;
+  padding: 1.5rem;
+  background: #fff;
+  border: 1px solid #e3e3df;
+  border-radius: 12px;
+
+  & label {
+    margin-top: 0.5rem;
+    font-weight: 600;
+  }
+
+  & input,
+  & textarea {
+    font: inherit;
+    padding: 0.5rem;
+    border: 1px solid #c9c9c4;
+    border-radius: 6px;
+  }
+
+  & [aria-invalid="true"] {
+    border-color: #b3261e;
+  }
+
+  & button {
+    justify-self: start;
+    margin-top: 1rem;
+    padding: 0.5rem 1rem;
+    font: inherit;
+    color: #fff;
+    background: #1d1d1f;
+    border: 0;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  & button:disabled {
+    opacity: 0.6;
+  }
+}
+
+.titan-erro {
+  color: #b3261e;
+  font-size: 0.875rem;
+}
+
+.titan-erro:empty {
+  display: none;
+}

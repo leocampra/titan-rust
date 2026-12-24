@@ -1,0 +1,20 @@
+<ui.Moldura titulo="Entrar">
+  <section class="conta">
+    <h1>Entrar</h1>
+    {#se aviso ~= ""}<p class="aviso">{aviso}</p>{/se}
+    <form acao={rota("contas.entra")}>
+      <label for="email">E-mail</label>
+      <input id="email" name="email" type="email" autocomplete="email">
+      {@erro email}
+      <label for="senha">Senha</label>
+      <input id="senha" name="senha" type="password" autocomplete="current-password">
+      <button class="ver" type="button" data-titan-mostra="senha" hidden>Ver a senha</button>
+      {@erro senha}
+      <label class="marca"><input name="lembrar" type="checkbox" value="true"> Lembrar de mim neste aparelho</label>
+      <input name="volta" type="hidden" value={volta}>
+      <button>Entrar</button>
+    </form>
+    <p><a href={rota("contas.esqueci")}>Esqueci a senha</a></p>
+    <p>Ainda não tem conta? <a href={rota("contas.cadastrar")}>Cadastre-se</a>.</p>
+  </section>
+</ui.Moldura>

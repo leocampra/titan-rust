@@ -3407,6 +3407,10 @@ compreensível.
 - ADRs `0021`–`0027` no formato Status/Contexto/Decisão/Consequências,
   seguindo `0020-self-hosting-por-etapas.md`:
 
+  > **Nota (2026-10-13):** os ADRs 0021–0026 foram escritos com temas
+  > diferentes desta tabela, e o 0027 foi usado pela Fase 6 (toolchain e
+  > Polars por fork). O ADR de self-hosting pleno toma o próximo número livre.
+
   | ADR | Decisão |
   |---|---|
   | 0021 | Tipos soma como `enum` Rust nominal, com `Box` automático na recursão |
@@ -3496,3 +3500,814 @@ arquitetura impede um `--target` depois, já que o alvo real é o `cargo`.
 | **5. Self-hosting pleno** | tipos soma + `match`, módulos de usuário, parser/checker em Titan | ⬅ **em execução** (T59–T92) |
 | 3b. Crypto Runtime | `titan-crypto` sobre o mecanismo da Fase 3 | Pendente |
 | 3c. AI Runtime | `titan-ai` sobre o mecanismo da Fase 3 | Pendente |
+| **6. Data Runtime acelerado** | `titan-data` sobre fork do Polars + `titan-gpu` (cudf reescrito em Rust, sobre OpenCL) | ⬅ **em execução** (T93–) |
+
+---
+
+# PRD — Titan-Rust · Fase 6: Data Runtime acelerado
+
+> Independente da Fase 5 (T91–T92 seguem pendentes e não bloqueiam esta fase).
+> Objetivo da fase: o `titan-data` roda sobre o **fork do Polars** e ganha um
+> executor de GPU próprio, o crate `titan-gpu`, que reescreve em Rust o que
+> interessa do cudf e fala com a GPU via **OpenCL** (lib `OpenCL::Compute` do
+> fork do OpenCL-SDK). O contrato `data.*` (ADR 0015) não muda. Tarefas a partir
+> de T93. O planejamento completo, com investigação e riscos, está em
+> `../plano.md` (fora deste repositório, ao lado dos forks).
+
+## Resumo executivo
+
+O `titan-data` vai crescer até unir o melhor do Pandas e do NumPy sobre o
+Polars. A ideia inicial era fazer um fork do cudf que falasse OpenCL; a
+investigação mostrou que isso não cabe:
+
+- **O Polars em Rust não tem CUDA.** No Polars Python, a GPU é o `cudf_polars`
+  (124 mil linhas em Python), que recebe o plano otimizado e chama o pylibcudf e
+  o libcudf (C++/CUDA, 226 mil linhas, 472 arquivos `.cu`).
+- O ponto de encaixe equivalente existe no Polars em Rust:
+  `LazyFrame::_collect_post_opt` entrega o plano otimizado
+  (`polars-lazy/src/frame/mod.rs:615`), e a subárvore suportada pode ser trocada
+  por um `AnonymousScan` (`polars-plan/src/plans/anonymous_scan.rs:16`), como o
+  polars-python faz com o `PythonScan`.
+
+**Decisões fixadas (confirmadas com o usuário):**
+
+1. **`titan-gpu` é "o cudf reescrito em Rust", como crate deste workspace.** O
+   fork do cudf fica só como referência de design e não é alterado.
+2. **GPU via FFI**: Rust → C ABI → `OpenCL::Compute` (C++, no OpenCL-SDK).
+3. **Toolchain fixado em Rust 1.99.0** (o fork do Polars exige ≥1.95).
+4. **Polars por fork local**, sem patches nossos enquanto o gancho bastar.
+5. **Contrato `data.*` inalterado** (ADR 0015): a GPU é detalhe interno.
+
+**Padrões do `cudf_polars` reaproveitados como conceito:** tradução por nó com
+fallback **da consulta inteira** para a CPU ao primeiro nó não suportado;
+avaliação por nó; `Column` imutável com dtype, máscara de nulos e flag de
+ordenação; teste "mesma consulta em CPU e GPU, comparar".
+
+**Convenções de trabalho** (herdadas): `titan/`, `lua/` e `../cudf/` somente
+leitura; `cargo test` restrito ao crate (`-p`), porque o workspace inteiro
+recompila o Polars; mensagens em português, nunca panic; testes de GPU rodam no
+PoCL (OpenCL na CPU) enquanto a máquina não expõe OpenCL na GPU.
+
+**Grafo de dependências:**
+Fatia 0: `T93`. Fatia 1: `T94 → T95 → T96 → T97 → T98 → T99 → T100`
+(dependem de T93). Fatias 2–4: tarefas criadas quando a fatia anterior fechar.
+
+---
+
+# Fatia 0 — Fundação (T93)
+
+## T93 — Toolchain 1.99.0 e `titan-data` sobre o fork do Polars ✅
+
+**Objetivo:** o `titan-data` compila e passa nos testes sobre o fork do Polars,
+só CPU, com o contrato `data.*` e a saída dos exemplos inalterados.
+
+**Detalhes:**
+- `rust-toolchain.toml` com `channel = "1.99.0"`.
+- `crates/titan-data/Cargo.toml`: `polars = { path =
+  "../../../polars/crates/polars", features = ["lazy", "csv"] }`.
+- `[patch.crates-io]` do `hashbrown` do pola-rs repetido na raiz.
+- `driver.rs`: o projeto gerado recebe uma cópia do `rust-toolchain.toml` e,
+  com `import data`, o `[patch]` da raiz.
+- Quebra de API corrigida: `mean_reduce` devolve `Result`.
+- `codegen.rs`: `#[allow(suspicious_runtime_symbol_definitions)]` no bloco
+  `extern "C"` (lint novo do 1.99 sobre `strlen` com `i64`).
+- ADR 0027.
+
+**Critério de aceite:** `cargo test -p titan-data` (8), `cargo test -p titanc`
+(677 unitários + 66 de integração, incluindo o e2e do `dados.titan`) e os
+demais crates verdes no 1.99; saída do `dados.titan` idêntica byte a byte;
+custo de build medido de novo e registrado no ADR 0027 (4m40s, 1,2 GB).
+
+**Depende de:** nada.
+
+---
+
+# Fatia 1 — GPU ponta a ponta: soma, média, mínimo, máximo (T94–T100)
+
+## T94 — C ABI da `OpenCL::Compute` ✅
+
+**Objetivo:** expor a lib C++ por uma fronteira C estável, utilizável por Rust
+ou qualquer outra linguagem.
+
+**Detalhes:**
+- `OpenCL-SDK/lib/include/CL/Compute/compute_c.h` + `lib/src/Compute/CApi.cpp`.
+- Handles opacos de contexto e buffer; criação de contexto por índice de
+  plataforma/device; `alloc`/`free`/`write`/`read`.
+- `reduce`, `scan`, `sort_by_key`, `copy_if`, `transform`.
+- Kernel genérico via `program_cache`: obter kernel, definir argumentos,
+  enfileirar.
+- Erros por código + mensagem; nenhuma exceção C++ atravessa a fronteira.
+
+**Critério de aceite:** testes da C ABI no `lib/test/Compute` verdes no PoCL,
+também com `POCL_MAX_WORK_GROUP_SIZE=16`, e limpos sob ASan.
+
+**Depende de:** T93.
+
+---
+
+## T95 — Crate `titan-gpu`: build e FFI ✅
+
+**Objetivo:** o workspace compila e linka a `OpenCL::Compute`.
+
+**Detalhes:**
+- `build.rs` com o crate `cmake`, a partir de `TITAN_OPENCL_SDK_DIR` (padrão
+  `../../../OpenCL-SDK`), com samples, clinfo e testes desligados; linka
+  `OpenCLCompute` estático, `stdc++` e o ICD loader do sistema.
+- `sys` (FFI cru) + wrappers seguros (`Device`, `Buffer`, RAII, `Send`).
+- Sem device OpenCL, `Device::padrao()` devolve erro em português, sem panic.
+
+**Critério de aceite:** `cargo test -p titan-gpu` aloca, escreve e lê de volta
+um buffer no PoCL.
+
+**Depende de:** T94.
+
+---
+
+## T96 — `column`: `Column` e `Table` ✅
+
+**Objetivo:** o modelo de dados da GPU, no molde do `Column` do cudf_polars.
+
+**Detalhes:**
+- `Column { dtype, len, data, validity: Option<Buffer>, sorted }` e `Table`.
+- Upload e download de/para `Series` do Polars para `i32`, `i64`, `f32` e `f64`,
+  preservando nulos (bitmask Arrow, LSB primeiro). Outros tipos devolvem
+  `Unsupported`.
+
+**Critério de aceite:** ida e volta CPU → GPU → CPU idêntica, com e sem nulos,
+coluna vazia e coluna com tamanho não múltiplo de 8.
+
+**Depende de:** T95.
+
+---
+
+## T97 — `ops::reduce` com nulos ✅
+
+**Objetivo:** os kernels das agregações da fatia.
+
+**Detalhes:**
+- Kernels OpenCL C próprios sobre `clc/workgroup.h`: `sum`, `mean`, `min`,
+  `max` e `count`, ignorando nulos.
+- Semântica do Polars: soma de coluna vazia = 0; média, mín e máx de coluna
+  vazia ou só de nulos = null.
+- `f64` em device sem `cl_khr_fp64` devolve `Unsupported` (cai para a CPU).
+
+**Critério de aceite:** resultados iguais aos do Polars na CPU: inteiros
+exatos, floats com tolerância relativa de 1e-12 (a ordem de soma difere).
+
+**Depende de:** T96.
+
+---
+
+## T98 — `engine`: tradução do plano e fallback ✅
+
+**Objetivo:** o executor que recebe o plano otimizado do Polars.
+
+**Detalhes:**
+- Callback de `_collect_post_opt`; o tradutor aceita
+  `DataFrameScan → Select[Agg(Sum|Mean|Min|Max|Count)(Column)]` e `Len`, e troca
+  a subárvore por um `AnonymousScan` que devolve o resultado da GPU.
+- Qualquer outro nó ou expressão → `Unsupported` → a consulta inteira roda na
+  CPU, sem resultado parcial.
+- Seleção por `TITAN_DATA_ENGINE=cpu|gpu|auto` (padrão `auto`: GPU se houver
+  device, senão CPU). Com `gpu` e sem device, erro em português.
+
+**Critério de aceite:** consulta suportada executa na GPU (contador de
+execuções do engine); consulta não suportada executa na CPU com o mesmo
+resultado.
+
+**Depende de:** T97.
+
+---
+
+## T99 — `titan-data`: feature `gpu` e equivalência CPU × GPU ✅
+
+**Objetivo:** ligar o engine ao contrato `data.*`.
+
+**Detalhes:**
+- Feature `gpu` no `titan-data`, **desligada por padrão** até a fatia ser
+  validada em GPU real, para não cobrar CMake/C++ de todo programa com
+  `import data`.
+- `soma`/`media`/`minimo`/`maximo` montam `df.lazy().select([col(n).agg()])` e
+  coletam pelo engine; mensagens e contrato inalterados.
+- Harness de equivalência no molde do `assert_gpu_result_equal` do cudf_polars.
+
+**Critério de aceite:** `cargo test -p titan-data` (sem feature) e
+`cargo test -p titan-data --features gpu` (PoCL) verdes, com colunas com nulos,
+vazias e de tipo errado; `dados.titan` com saída idêntica nos dois modos.
+
+**Depende de:** T98.
+
+---
+
+## T100 — ADR 0028 e fechamento da Fatia 1 ✅
+
+**Objetivo:** registrar as decisões e o custo novo.
+
+**Entregáveis:**
+- ADR 0028: `titan-gpu` como o cudf reescrito em Rust; cudf e cudf_polars só
+  como referência; fallback da consulta inteira; tolerância de float.
+- Custo de build com a feature `gpu` medido e registrado.
+- `docs/arquitetura.md` e `README.md` com o engine e a variável
+  `TITAN_DATA_ENGINE`.
+
+**Depende de:** T99.
+
+---
+
+## Fatias seguintes (esboço)
+
+- **Fatia 2 — Expressões e filtros:** `BinaryExpr` aritmético e de comparação
+  com propagação de nulos; `Literal`, `Cast`, `Filter` (máscara + `copy_if`);
+  `Slice`, `Sort` (radix) e `HStack`.
+- **Fatia 3 — Relacional:** `GroupBy` por hash (`static_map`) e por ordenação;
+  `Join` por hash (inner, left); `Distinct`.
+- **Fatia 4 — Rumo a Pandas/NumPy:** colunas residentes na GPU (sem re-upload a
+  cada chamada); `ndarray` numérico sobre o mesmo `Column`; strings (offsets +
+  kernels); leitura direta de arquivo para a GPU com `file_handle`.
+
+A API `data.*` nova das fatias 2–3 (nomes em português, assinaturas) é decidida
+com o usuário antes de cada fatia.
+
+## Riscos da fase
+
+1. **Custo de build** sobe de novo com CMake + C++ do OpenCL-SDK: por isso a
+   feature `gpu` nasce desligada.
+2. **Diferença de arredondamento** em floats: a soma paralela não reproduz a
+   ordem sequencial; a tolerância precisa estar escrita no ADR.
+3. **Sem `fp64`** em algumas GPUs (comum em integradas): `f64` cai para a CPU.
+4. **Nada foi testado em GPU real:** a GTX 1650 não expõe OpenCL no WSL. Os
+   testes rodam no PoCL; ligar a GPU por padrão exige validação em hardware.
+5. **Transferência domina em dados pequenos:** sem colunas residentes (Fatia
+   4), a GPU só compensa acima de um limiar de tamanho, a ser medido.
+
+---
+
+# Fatia 2 — Expressões e filtros (T101–T105)
+
+## T101 — `expr.rs`: expressões por linha compiladas num kernel ✅
+
+**Objetivo:** o equivalente ao jitify + `transform` do libcudf. Cada
+`select`/`with_columns`/`filter` vira um kernel OpenCL gerado da árvore de
+expressões, que lê cada coluna uma vez (fusão).
+
+**Detalhes:**
+- Aritmética com wrap. `/` da API Rust é floor em inteiros (o `Div` da Series);
+  `//` e `%` arredondam para baixo; divisor zero vira nulo.
+- Comparações com ordem total de float (NaN igual a NaN e maior que tudo);
+  `eq_missing`/`ne_missing`.
+- `&`/`|` com lógica de Kleene em booleanos e bit a bit em inteiros; `xor`.
+- `cast` estrito (overflow devolve a consulta à CPU, que dá o erro do Polars),
+  não estrito (nulo) e com wrap.
+- `when/then/otherwise`, `not`, `is_null`, `is_not_null`, `is_nan`,
+  `is_finite`, `is_infinite` e negação.
+
+**Critério de aceite:** `tests/expressoes.rs` contra a CPU, inclusive extremos
+de `i64`, e com `POCL_MAX_WORK_GROUP_SIZE=16`.
+
+## T102 — `ops::reorganiza` e `ops::ordena` ✅
+
+**Objetivo:** `gather`, compactação por máscara (`apply_boolean_mask`) e
+permutação de ordenação (`sorted_order`).
+
+**Detalhes:** radix estável de 32 bits da `OpenCL::Compute` em várias passadas
+(chaves de 64 bits em duas metades, depois a passada de nulos), com transformação
+que preserva a ordem de inteiros com sinal e de floats.
+
+## T103 — Engine: Filter, Select por linha, HStack, Slice, Sort ✅
+
+**Critério de aceite:** consultas com esses nós rodam na GPU e batem com a CPU.
+Top-k (`sort().limit()`) ignora o `DynamicPred`, que só poda scans, e plano sem
+computação fica na CPU.
+
+## T104 — API `data.*` para filtro, ordenação e expressões ⏸ (aguarda decisão)
+
+**Objetivo:** expor ao programa Titan o que o engine já executa.
+
+**Pendente de decisão com o usuário:** como expressões entram na linguagem (DSL
+de colunas, nomes em português). Até lá, o engine é usado pelas agregações do
+contrato atual.
+
+## T105 — Fechamento da Fatia 2 ✅
+
+ADR da semântica de expressões; atualização do README e da arquitetura.
+
+---
+
+# Fatia 3 — Relacional (T106–T109)
+
+## T106 — `ops::agrupa`: agrupamento por ordenação ✅
+Fronteiras por chave (nulo forma grupo, NaN = NaN, −0.0 = 0.0), scan para os
+índices de grupo, redução por segmento, primeira e última linha e ordem de
+aparição.
+
+## T107 — `ops::junta`: join e distinct ✅
+Inner/left join por sort-merge sobre a concatenação das chaves; `nulls_equal`;
+saída na ordem da esquerda. `distinct` com keep first/last/none.
+
+## T108 — Engine: GroupBy, Join, Distinct ✅
+**Critério de aceite:** `tests/relacional.rs` contra a CPU. Fica para a CPU:
+group_by dinâmico/rolling/com apply; join right/full/semi/anti/asof, com
+validação de unicidade ou com chave por expressão; mediana e demais agregações.
+
+## T109 — Fechamento da Fatia 3 ✅
+ADR (sort-based em vez de hash: radix estável já existente, ordem determinística,
+custo O(n·passadas)); README e arquitetura.
+
+---
+
+# Fatia 4 — Rumo a Pandas/NumPy (T110–T114)
+
+## T110 — Colunas residentes na GPU ✅
+Cache de colunas por identidade do buffer Arrow (imutável), que segura a origem
+viva enquanto a cópia no dispositivo existe; limite de memória e LRU.
+
+## T111 — Strings ✅
+Coluna de strings com offsets e bytes; ida e volta, `gather`, igualdade com
+literal e com outra coluna, filtro.
+
+## T112 — `ndarray` numérico ✅
+Vetores e matrizes sobre a mesma memória do dispositivo: operações elemento a
+elemento, reduções, produto escalar, `matmul` e transposição.
+
+## T113 — IO direto de arquivo para a GPU ✅
+`file_handle` da OpenCL::Compute pela interface C; leitura e escrita binária de
+colunas e arrays (`fromfile`/`tofile`).
+
+## T114 — Fechamento da Fatia 4 e da Fase 6 ✅
+ADRs, README, arquitetura e regressão completa.
+
+---
+
+# PRD — Titan-Rust · Fase 7: Titan Web
+
+> Objetivo da fase: um framework web MVC (o melhor do Laravel, do Django e do
+> FastAPI) escrito em Titan. Ao compilar, o projeto gera **dois builds**: o
+> servidor (Rust nativo, axum + sqlx) e o cliente (módulos ES, HTML5 e CSS3,
+> emitidos pelo `titanc`, sem Node no build). Tarefas a partir de T115, ADRs a
+> partir do 0032. O planejamento completo está em `../plano-web.md`.
+
+## Resumo executivo
+
+**Decisões do usuário (2026-12-10):**
+
+1. **Renderização por rota, com critério de segurança:** tela informativa pode ser
+   SPA (`como tela`); formulário e alteração de dados vão por SSR (`pagina`, o
+   padrão).
+2. **Bancos:** PostgreSQL, MySQL e SQLite.
+3. **Declarações novas:** `modelo`, `rotas` e `componente`.
+
+**Convenções de trabalho** (herdadas, mais uma nova): `cargo test` sempre com
+`-p`; mensagens em português, nunca panic; nada commitado sem autorização.
+**Novo:** testes com navegador (Playwright) e com imagens de Postgres e MySQL
+rodam só no servidor de homologação (192.168.18.10), nunca no disco local. Com
+o servidor desligado, o código é escrito e esses testes ficam pendentes.
+
+**Grafo de dependências:** F0 (`T115 → T116 → T117 → T118 → T119`) →
+F1 (`T120 → … → T125`) e F2 em paralelo → F3 → F4 → F5 → F6 → F7. As tarefas
+das fatias 2 a 7 são criadas quando a anterior fechar.
+
+---
+
+# Fatia 0 — Fundação da linguagem (T115–T119)
+
+## T115 — Métodos em record ✅
+
+**Objetivo:** `function Produto:total(): float ... end` (método, com `self`) e
+`function Produto.novo(...): Produto ... end` (função associada); chamada com
+`p.total()`, `p:total()` e `Produto.novo(...)`.
+
+**Detalhes:**
+- Parser: `function Nome:metodo(...)` vira `TopLevelMethod`, e
+  `function Nome.funcao(...)` vira `TopLevelStatic` (nós que já existiam na AST
+  e que o parser não produzia).
+- Checker:
+  - métodos e funções associadas por record, numa tabela própria;
+  - `self` é parâmetro implícito do tipo do record; declarar outro parâmetro
+    `self` é erro;
+  - erros em português: record inexistente, record de outro módulo, nome
+    repetido, nome igual ao de um campo, método em `enum`;
+  - o receptor conta como uso mutável e entra na checagem de empréstimo duplo
+    (`p.combina(p)` é recusado, como `f(p, p)`);
+  - de outro módulo: `p.metodo()` com `p` de um record importado e
+    `modulo.Record.funcao(...)`.
+- Codegen: um bloco `impl Record` com funções associadas
+  (`Produto::titan_total(self_titan: &mut Produto)`); a chamada passa o receptor
+  por `&mut`, como todo composto (ADR 0007).
+- Exportação: os métodos entram em `ModuloExportado`.
+- LSP: hover e go-to-definition no nome do método.
+
+**Critério de aceite:** testes unitários de parser, checker e codegen; teste de
+integração que compila e roda um programa com métodos (inclusive mutação de
+`self` vista pelo chamador e chamada entre módulos); regressão do `titanc`
+verde; Rust gerado dos `examples/` sem mudança.
+
+**Depende de:** nada.
+
+## T116 — Efeitos inferidos `assincrono` e `falivel` ✅
+
+**Objetivo:** o programador nunca escreve `async` nem trata erro de
+infraestrutura; o compilador deduz pelo grafo de chamadas.
+
+**Detalhes:**
+- Spike primeiro: `&mut` atravessando `.await` e `for`-in com `await` no corpo.
+- `CapabilityFn` ganha `efeitos`; o checker calcula o ponto fixo, entre módulos
+  e com métodos.
+- Rust gerado: `async fn` + `.await`; `Result<T, titan_runtime::Erro>` + `?`;
+  `Box::pin` na recursão assíncrona; `#[tokio::main]` só quando há efeito
+  assíncrono; `main` falível mantém a mensagem em português e o código 1.
+- Capability de teste `tempo` (`tempo.esperar(ms)`, assíncrona).
+
+**Critério de aceite:** programa sem efeito gera Rust idêntico ao de antes;
+testes de propagação, recursão e erro.
+
+**Depende de:** T115.
+
+## T117 — JSON ✅
+
+**Objetivo:** record, enum, `T?`, array e map viram JSON e voltam.
+
+**Detalhes:** `#[derive(Serialize, Deserialize)]` só quando o programa usa
+JSON; capability `json` com `json.codifica(x)` e `json.decodifica(s) as T`
+(falível, erro em português com o caminho do campo).
+
+**Critério de aceite:** ida e volta de todos os tipos; JSON inválido dá erro
+com o caminho (`itens[2].preco`).
+
+**Depende de:** T116.
+
+## T118 — Regras de validação em campos ✅
+
+**Objetivo:** o Pydantic do Titan.
+
+**Detalhes:** depois do tipo do campo: `tamanho a..b`, `minimo`, `maximo`,
+`formato email|url|"regex"`, `um_de(...)`, `padrao v`. O compilador gera a
+validação e a lista de erros por campo, em português. Regra incompatível com o
+tipo é erro de compilação.
+
+**Critério de aceite:** testes por regra, inclusive nos limites.
+
+**Depende de:** T117.
+
+## T119 — Fechamento da Fatia 0 ✅
+
+ADRs 0032–0035, README, `docs/arquitetura.md` e regressão por crate.
+
+---
+
+# Fatia 1 — Segundo alvo: Titan → JavaScript (T120–T125)
+
+## T120 — Runtime `titan-cliente` (base) ✅
+Semântica do Titan em JS (print, concatenação e formatação de float iguais às do
+Rust, `integer` checado na faixa segura, `//`, `%`, `^`, indexação checada,
+`Map`, clone, `value`, cast). **Aceite:** `node --test`.
+
+## T121 — Codegen JS: núcleo ✅
+Funções, `local`, controle de fluxo, `break`/`continue`, operadores.
+
+## T122 — Codegen JS: compostos e o resto da linguagem ✅
+Arrays, maps, records, enum/`match`, `T?`, `as`/`value`, retornos múltiplos,
+`for`-in, métodos e efeitos.
+
+## T123 — Módulos, alvos e driver ✅
+Um módulo ES por módulo Titan; `titanc --alvo rust|js|ambos`; capabilities por
+alvo. **Aceite:** um projeto de dois módulos com `texto`, `io`, `tempo` e `json`
+tem saída, erro e código de saída idênticos no binário Rust e no `node`, e o
+oráculo JSON (`crates/titan-cliente/oraculo/json/`) não acha diferença.
+
+## T124 — Oráculo Rust × JS ✅
+`examples/hello`, `nucleo`, `compostos` e programas de borda com stdout idêntico
+no binário Rust e no `node`. Feito, e com a meta extra: o selfhost (`titanself`) roda no
+`node` com a mesma saída (testes `t124_*` e `crates/titan-cliente/oraculo/`).
+
+## T125 — Fechamento da Fatia 1 ✅
+ADR 0036, documentação e regressão.
+
+---
+
+# Fatia 2 — Servidor HTTP e rotas tipadas (T126–T134)
+
+Detalhes no `../plano-web.md`, seção 6.
+
+## T126 — Variáveis de módulo e o efeito `estado` ✅
+`local nome: T = exp` no topo, sempre privado ao módulo, com um inicializador
+sem efeitos. O efeito `estado` é inferido. No Rust vira `estado: &mut Estado`,
+e no JS um `let` do módulo. **Aceite:** e2e com a mesma saída nos dois alvos.
+
+## T127 — Runtime `titan-web` ✅
+axum, tokio e tower-http: extração, validação (422), `web.Requisicao`,
+`web.Resposta`, nil → 404, erro → 500 sem derrubar o servidor, estado
+serializado e restaurado em caso de erro, e middlewares padrão. **Aceite:**
+testes com `oneshot`.
+
+## T128 — Declaração `rotas`: sintaxe ✅
+`rotas web|api`, os verbos, `grupo`, `com` e `recurso ... apenas|exceto`.
+
+## T129 — Checker das rotas ✅
+Parâmetros por nome e por tipo, retornos, as ações de `recurso`, a assinatura
+dos middlewares, as duplicatas e as mensagens em português.
+
+## T130 — Codegen das rotas e o binário servidor ✅
+Handlers axum; `./app`, `./app rotas` e `./app openapi`.
+
+## T131 — OpenAPI 3.1 e `/docs` ✅
+**Aceite:** o documento passa no `openapi-spec-validator`.
+
+## T132 — CLI `titan` ✅
+`novo`, `construir`, `rotas` e `servir` (com recarga), e o target dir
+compartilhado. `testar` foi para a F7.
+
+## T133 — `examples/web/tarefas` e os testes HTTP de ponta a ponta ✅
+**Aceite:** passa nos testes HTTP em porta aleatória; o build frio e o
+incremental são medidos.
+
+## T134 — Fechamento da Fatia 2 ✅
+ADRs, documentação e regressão.
+
+---
+
+# Fatia 3 — Componentes nos dois alvos: os dois builds (T135–T145)
+
+Detalhada no `../plano-web.md`, seção 6. Componente é um tipo (as props), o
+template fica num `.html` ao lado, o mesmo render roda no servidor e no
+navegador, e a tela e a ilha montam por cima do HTML do servidor.
+
+## T135 — Declaração `componente`: sintaxe e checker ✅
+O parser desaçucara o componente em records, construtor e métodos (ADR 0032),
+que os dois alvos já compilam; prop só de leitura, local que esconde membro e
+função de componente com efeito são erros.
+
+## T136 — Linguagem de template ✅
+O `.html` vira o método `titan_visao` e a função `titan_render_<nome>`: o
+mesmo render nos dois alvos. `{exp}` escapado, `{#se}`/`{#para}`/`{@filhos}`,
+componentes, atributos booleanos e de URL, eventos `onclick={f}`; `<script>`,
+`<style>`, `style=` e JavaScript inline são erros de compilação.
+## T137 — Render no servidor (Rust) ✅
+Controlador de `rotas web` que devolve um componente com `visao` (`X` ou `X?`)
+responde a página; o render roda dentro da proteção da requisição (erro no
+template → 500, servidor de pé). Em `rotas api`, o componente é JSON.
+## T138 — Render no cliente (JS) e o oráculo de render ✅
+`componente.js`: `montar` por cima do HTML do servidor (sem trocar nó),
+eventos delegados `data-t-*`, morph posição por posição, com `value`,
+`checked` e `selected` seguindo o template só quando ele muda. O oráculo
+(300 sementes, Rust × Node × DOM mínimo) está verde. `{#para}` sobre um map
+num template é erro, porque a ordem difere entre os alvos.
+## T139 — `como tela` e o roteador SPA ✅
+`get ... como tela`: página com o envelope (módulo, componente, props) e o
+`tela.js`; o envelope quando o navegador navega (`Accept` próprio), 204 nas
+rotas que não são tela. O navegador recebe só a fatia que os componentes
+alcançam, servida em `/_titan/` de dentro do binário. `rota(...)` vai para a
+F5.
+## T140 — Ilhas ✅
+`<X carregar="imediato|visivel|ocioso|interacao">` vira `<titan-ilha>` (raiz desde
+o servidor, props em JSON) mais o `ilha.js`, que monta no gatilho. Componente
+com eventos dentro de outro template sem `carregar` é erro de compilação.
+## T141 — CSS com escopo ✅
+`estilo "x.css"`: lightningcss reescreve cada seletor para exigir a classe do
+componente (`t-` + hash de `modulo.Nome`) em todo composto, achata o
+aninhamento, prefixa e minifica. Todo elemento do template (menos o `<head>`)
+ganha a classe; o `estilo.css` é servido em `/_titan/` e o `<link>` entra no
+`<head>` dos documentos desenhados por componentes.
+## T142 — O build do cliente e o servidor de estáticos ✅
+`dist/` com JS minificado pelo oxc, hash do conteúdo no nome, só o runtime
+alcançado e `manifesto.json`; importmap no `<head>` com o `'sha256-...'` dele na
+CSP; `modulepreload` por tela; cache imutável pelo nome com hash e ETag/304 pelo
+simples; `publico/` embutido. Runtime da tela: 5,2 KB com gzip (6,0 KB com ilha),
+graças ao `props.js` e ao `codifica.js` separados do `json.js`.
+## T143 — `examples/web/loja`, primeira parte ✅
+Loja em memória: duas telas (lista e detalhe), uma ilha (comprar), moldura e cartão
+com filhos, CSS com escopo por componente, página SSR sem JS, API JSON e
+`publico/`; testada pela CLI em `titan-cli/tests/exemplo_loja.rs`.
+## T144 — Testes no navegador (Playwright, no 192.168.18.10) ✅
+`e2e/navegador/rodar.sh`: a loja construída aqui roda no 192.168.18.10, e o
+Playwright (imagem oficial, só no servidor) confere SPA com histórico, ilha (também
+vinda da navegação, defeito achado e corrigido), HTML do navegador igual ao do
+servidor, CSS com escopo, páginas sem JS e zero violação de CSP: 6/6.
+## T145 — Fechamento da Fatia 3 ✅
+ADRs 0041–0044, README, arquitetura e regressão: integração 97/97, oráculo de
+render e Playwright verdes, runtime da tela em 5,2 KB com gzip.
+
+# Fatia 4 — Modelos, ORM e migrações (T146–T157)
+
+Detalhada no `../plano-web.md`, seção 6. O modelo é a fonte de verdade do
+banco, da validação e do JSON. O `titan-db` monta o SQL dos três dialetos a
+partir de uma árvore, sempre com parâmetros, e as migrações são geradas pela
+diferença.
+
+## T146 — `decimal` ✅
+Ponto fixo exato nos dois alvos (mantissa `i128`/`BigInt`), `/` só com casas e
+arredondamento explícitos (meio para o par), literal lido do texto, JSON como
+string; oráculo Rust × JS.
+## T147 — `data` e `data_hora` ✅
+Data civil e instante UTC (em milissegundos) com as mesmas contas nos dois
+alvos; fuso IANA só onde é preciso (`jiff` no Rust, `Intl` no JS); funções
+em `tempo`; o relógio é efeito e fica fora dos componentes; oráculo.
+## T148 — Declaração `modelo` ✅
+Record com metadados: id implícito, `unico`, `indice`, `privado`,
+`automatico`, `casas`, relações carregadas só com `com(...)`; `privado` nunca
+sai do servidor. O desaçúcar é do checker (`checker/modelo.rs`); a relação é
+o tipo `Relacao`, que aborta se lida sem carregar, nos dois alvos; "tem
+muitos" com `por` e muitos para muitos com tabela de ligação.
+## T149 — Crate `titan-db` ✅
+Um pool por dialeto (sqlx), árvore de consulta, SQL de cada banco com
+parâmetros, tipos Titan nos três bancos. Texto byte a byte, decimal sem
+arredondamento escondido e nulos na mesma ordem nos três; o mesmo roteiro
+passa no SQLite, no Postgres 18 e no MySQL 8.4.
+## T150 — Consultas com a DSL de colunas ✅
+`Gasto.onde(...).ordenar(...).pagina(...)` e os fins `todos`, `primeiro`,
+`contar`, `existe`, `soma`, `media`, `minimo`, `maximo` e `agrupar` +
+`selecionar` num record declarado, tudo conferido na compilação (nome de
+coluna é coluna; o resto é parâmetro). Gera a árvore do `titan-db` com
+`.await?`; o JS recusa; `[web] bancos` escolhe os drivers. O mesmo programa
+dá a mesma saída no SQLite, no Postgres 18 e no MySQL 8.4 (a média de
+coluna exata é dividida no Rust, porque o `AVG` do MySQL arredondava).
+## T151 — Active Record ✅
+`Gasto.criar(dados)` (literal, valor ou record com os campos conferidos, sem
+`id`, `automatico`, `privado` nem relação em massa), `Gasto.buscar(id)`,
+`g:salvar()`, `g:excluir()`, `atualizar`/`excluir` em massa de uma consulta
+filtrada e o passo `com(rel)` nas três relações, uma consulta a mais por
+relação. As regras e os `automatico` antes de gravar; o `unico` vira erro de
+campo, e na rota 422 com os campos. O mesmo programa dá a mesma saída no
+SQLite, no Postgres 18 e no MySQL 8.4.
+## T152 — Efeitos `le`/`escreve` e transação por requisição ✅
+Os efeitos `le` e `escreve`, inferidos pelo grafo de chamadas. Componente com
+banco e `get` que escreve são erros de compilação; a saída explícita é
+`permite escrita` na rota, e a tabela de rotas marca `[escreve]`. Quem escreve
+(controlador ou middleware) roda numa transação guardada em `task_local`,
+dentro do lock do estado: o erro desfaz o banco e o estado juntos. O servidor
+abre o banco ao subir. `g:ligar(tags, t)` e `g:desligar(tags, t)`; `excluir`
+leva as ligações; a chave estrangeira violada vira erro de campo (422), com
+`SAVEPOINT` no Postgres. Igual no SQLite, no Postgres 18 e no MySQL 8.4.
+## T153 — Migrações ✅
+Um arquivo TOML por migração (`migracoes/NNNN_nome.toml`), com operações
+neutras e reversíveis; o estado é o replay dos arquivos, e a diferença contra
+os modelos dá a próxima, em fases que valem nos três bancos. A crate pura
+`titan-esquema` faz o esquema, a diferença, o TOML e o DDL de cada banco (a
+recriação de tabela no SQLite), e é a mesma no compilador, na CLI e no
+`titan-db`. `titan migracao criar|sql|estado` na pasta do projeto; o binário
+leva as migrações conferidas na compilação e ganha `migracao
+aplicar|reverter|estado|sql`, com a tabela `titan_migracoes`, uma transação
+por migração no Postgres e no SQLite e a volta pelas inversas no MySQL. O
+servidor não sobe com migração pendente. `unico`/`indice` num texto pedem
+`tamanho` até 768. O mesmo projeto aplica, responde e reverte no SQLite, no
+Postgres 18 e no MySQL 8.4.
+## T154 — Sementes ✅
+`[web] sementes` aponta o arquivo, que é um módulo do projeto, com a
+`function semear()` (conferida na compilação). `./app semear` abre o banco,
+confere as migrações e roda a `semear()` numa transação: tudo ou nada, com a
+mensagem e os campos quando falha. A idempotência é do autor, que busca antes
+de criar.
+## T155 — Matriz dos três bancos no 192.168.18.10 ✅
+`scripts/testes-bancos.sh` sobe Postgres 18 e MySQL 8.4 em containers do
+servidor (dados em tmpfs, portas só locais lá), abre o túnel, roda a suíte do
+`titan-db` e os testes de integração do banco nos três, e apaga os containers
+no fim. A injeção de SQL (aspas, curingas, barra invertida, `;`, comentários)
+chega como dado em igual, `em`, `contem`, `comeca_com`, atualização e no
+`preencher` das migrações.
+## T156 — A loja com banco ✅
+O catálogo da loja é o `modelo Produto`, com a migração inicial e as sementes
+num SQLite; o teste do exemplo e o Playwright preparam o banco. Corrigida a
+View Transition pulada por uma navegação seguinte, que virava erro na página.
+## T157 — Fechamento da Fatia 4 ✅
+ADRs 0045–0048, README (modelos, banco e migrações), arquitetura e a
+regressão final nos três bancos.
+
+# Fatia 5 — Formulários e segurança SSR (T158–T169)
+
+Detalhada no `../plano-web.md`, seção 6. Rotas com nome, formulários tipados
+contra o record da rota, sessão num cookie cifrado, CSRF, reexibição com o
+padrão PRG, aprimoramento progressivo e a suíte de segurança.
+
+## T158 — Nomes de rota e `rota(nome, args)` ✅
+Cada rota tem um nome (o controlador como está escrito em `rotas`; as ações
+de um `recurso`). `rota("produtos.mostra", p.id)` monta o caminho nos dois
+alvos, conferido na compilação.
+## T159 — Corpo de formulário e `_metodo` ✅
+O record do corpo também vem de `application/x-www-form-urlencoded`, e o
+`_metodo` de um POST de formulário vale como PUT, PATCH ou DELETE.
+## T160 — Sessão e mensagens flash ✅
+Cookie cifrado e autenticado, capability `sessao` e efeito `sessao`; a falha
+da requisição desfaz a sessão.
+## T161 — CSRF, origem e cabeçalhos ✅
+Token mascarado nas rotas web de alteração, origem conferida, HSTS e
+`Permissions-Policy`; 403 em português.
+## T162 — Reexibição (PRG) ✅
+Erros e valores enviados na sessão e 303 para a página do formulário; 422
+para o envio pelo runtime.
+## T163 — `<form acao>` nos templates ✅
+URL, método e campos ocultos gerados; campos conferidos contra o record,
+atributos HTML5 das regras, `{@erro}` e a regra D1.
+## T164 — Aprimoramento progressivo e validação no cliente ✅
+`formulario.js`: a mesma validação do servidor no navegador, envio por
+`fetch`, e tudo funcionando sem JS.
+## T165 — O valor do campo no evento ✅
+`oninput={f}` com `f(valor: string)` e `onchange` com `f(marcada: boolean)`.
+## T166 — Páginas de erro em HTML ✅
+As rotas web respondem erro em HTML, com `erro -> f` para a página do
+programa.
+## T167 — Suíte de segurança e ASVS nível 1 ✅
+CSRF, XSS, campo privado, redirecionamento aberto, sessão adulterada e as
+regras de compilação; `docs/seguranca.md` com o ASVS nível 1.
+## T168 — A loja com formulário ✅
+Avaliações dos produtos numa página SSR, com e sem JS no Playwright.
+## T169 — Fechamento da Fatia 5 ✅
+ADRs, documentação e regressão.
+
+# Fatia 6 — Baterias (T170–T187) ✅
+
+Detalhada no `../plano-web.md`, seção 6. Primitivas de autenticação no
+framework e o módulo de contas gerado no programa, o usuário injetado por
+tipo, upload e armazenamento, e-mail, tarefas e agendador, cache, admin
+automático, i18n e OIDC.
+
+## T170 — Senhas, tokens e limite ✅
+As capabilities `senha` (argon2id), `token` (aleatório, resumo, assinado
+com propósito e validade) e `limite`, e `req:ip()` e `req:bearer()`.
+## T171 — O login na sessão ✅
+`sessao.entra`, `sai`, `usuario` e `versao`, com o `lembrar` e o teto
+absoluto da sessão.
+## T172 — `usuario -> f` e o usuário por tipo ✅
+O parâmetro do tipo do usuário recebe o usuário da requisição; sem ele,
+303 para `entrar` na web e 401 na API.
+## T173 — `titan gerar autenticacao` ✅
+O módulo de contas no projeto: cadastro, entrar, sair, trocar a senha e
+sair de todos, com o limite de tentativas, os templates e a migração.
+## T174 — Autorização ✅
+Grupos e permissões no módulo gerado, `web.proibido`, o middleware com o
+usuário, a política por modelo e o escopo das consultas.
+## T175 — Upload ✅
+`multipart/form-data` com `web.Arquivo`, as regras de tamanho e de tipo
+pelos bytes e o limite de corpo por rota.
+## T176 — Armazenamento ✅
+A capability `arquivos` em disco e em S3 compatível, servindo sem
+executar.
+## T177 — E-mail ✅
+A capability `email` por SMTP, e o modo `log:` para o desenvolvimento.
+## T178 — Tarefas ✅
+A declaração `tarefas` e `tarefa(nome, args)`, a fila no banco dentro da
+transação da requisição, os trabalhadores e as tentativas.
+## T179 — Agendador ✅
+`a_cada` e `todo_dia`, sem repetir entre réplicas.
+## T180 — Cache ✅
+A capability `cache` na memória do processo, com o teto e o LRU; o que a
+requisição guarda só entra se ela der certo.
+## T181 — Esqueci a senha e confirmação de e-mail ✅
+O token assinado, o e-mail pela fila e o link que vale uma vez, no módulo
+gerado; e o `web.url`, que tira o endereço do `TITAN_URL`.
+## T182 — Admin: o módulo e a lista ✅
+`admin "/admin" -> contas.e_admin` em `rotas web`: o módulo `titan_admin`
+sintetizado dos modelos, com a lista, a busca, os filtros e a ordenação.
+## T183 — Admin: formulários e exclusão ✅
+Criar, editar, ligar e excluir, protegidos pela função do `admin`; o
+`privado` não aparece.
+## T184 — i18n ✅
+As traduções conferidas na compilação, `t()`, o idioma da requisição e a
+formatação, nos dois alvos.
+## T185 — OIDC ✅
+Login por um provedor OIDC (Keycloak), com o provedor falso nos testes.
+## T186 — A loja com contas, admin e foto ✅
+A loja completa no Playwright. No caminho: `procura` na consulta (sem
+maiúsculas nem acentos, igual nos três bancos), o SQLite em WAL, e o composto
+opcional que um ramo muda.
+## T187 — Fechamento da Fatia 6 ✅
+ADRs 0052 a 0060, a lista do ASVS (com o `senha.comum`), documentação e
+regressão.
+
+# Fatia 7 — DX e produção (T188–T198)
+
+Detalhada no `../plano-web.md`, seção 6. Testes escritos em Titan, geradores,
+o editor no projeto inteiro, a implantação e o benchmark; no fim, o sistema
+financeiro de ponta a ponta.
+
+## T188 — `titan testar`: a capability `teste` e os testes de função ✅
+## T189 — Testes com banco, páginas, tarefas e e-mails ✅
+## T190 — `titan gerar modelo|controlador|componente|recurso` ✅
+O cadastro inteiro num comando, com a migração e os testes, e com `dono` para
+cada pessoa só ver o que é dela. No caminho: o `T?` nos templates, a
+`web.Resposta?` e o `{@erro id}`.
+## T191 — O editor entende o projeto ✅
+O `titan-lsp` analisa o programa do `titan.toml`: o erro no arquivo dele,
+mesmo fechado, e o hover, a definição e o completar entre módulos.
+## T192 — O editor nos templates e nas declarações novas ✅
+O mesmo nos `.html`, nas rotas, nas consultas, nas tarefas e nas mensagens; e
+o realce dos templates na extensão do VS Code.
+## T193 — Operação: saúde, prontidão e `/docs` desligável ✅
+`/_titan/saude`, `/_titan/pronto` e `./app saude`; a prontidão que cai antes de
+o servidor parar (`TITAN_ESPERA_AO_PARAR`); e `TITAN_DOCS=0`.
+## T194 — `titan gerar implantacao` ✅
+O `Dockerfile`, o `.dockerignore` e o `stack.yml` com o que o programa usa, e as
+migrações aplicadas ao subir (`TITAN_MIGRAR=1`). A loja foi atualizada na
+homologação com carga, sem perder requisição.
+## T195 — A segurança que faltava ✅
+A conferência das dependências contra o RustSec, com todo programa preso às
+versões conferidas; o `integrity` do que as páginas pedem; e o botão de ver a
+senha e o medidor nas contas.
+## T196 — Benchmark com Laravel, Django e FastAPI ✅
+A mesma API e a mesma página nos quatro, no servidor de homologação: com a mesma
+CPU, o Titan atendeu de 3,8 a 5,9 vezes o melhor dos outros
+(`e2e/comparacao/README.md`).
+## T197 — Fechamento da Fatia 7 ✅
+Os ADRs 0061 a 0065, a arquitetura, o README e a regressão inteira.
+## T198 — O sistema financeiro de ponta a ponta ✅
+`examples/web/financas`: contas, ganhos, gastos com recibo, categoria escolhida
+pelo sistema e painel, no Chromium com os três bancos e no ar na homologação. As
+falhas do framework que ele mostrou foram corrigidas.

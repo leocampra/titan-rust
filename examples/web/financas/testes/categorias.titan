@@ -1,0 +1,119 @@
+-- Os testes de /categorias (titan gerar recurso): `titan testar categorias`. São do programa,
+-- como o módulo: mudou uma regra, mude o teste dela.
+import categorias
+import contas
+import teste
+
+-- Uma pessoa, com um nome de três letras.
+local function pessoa(nome: string): contas.Usuario
+    return contas.Usuario.criar({nome = nome, email = nome .. "@exemplo.com", senha_resumo = nome})
+end
+
+local function navegador_de(u: contas.Usuario): teste.Navegador
+    local n = teste.navegador()
+    n:entra(u.id, u.versao_da_sessao)
+    return n
+end
+
+local function preenchido(u: contas.Usuario): {string: string}
+    return {
+        ["nome"] = "Um exemplo",
+        ["palavras"] = "Um exemplo"
+    }
+end
+
+function teste_cria_e_mostra()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    teste.igual(n:abre("/categorias/novo").status, 200)
+    local r = n:envia("/categorias", preenchido(u))
+    teste.igual(r.destino, "/categorias")
+    teste.igual(categorias.Categoria.contar(), 1)
+    r = n:abre("/categorias")
+    teste.igual(r.status, 200)
+    teste.contem(r.corpo, "Um exemplo: gravada.")
+    teste.igual(n:abre("/categorias/1").status, 200)
+end
+
+function teste_recusa_o_que_falta()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    local campos = preenchido(u)
+    campos["nome"] = ""
+    local r = n:envia("/categorias", campos)
+    teste.igual(r.status, 422)
+    teste.confere(r.erros["nome"] ~= "")
+    teste.igual(categorias.Categoria.contar(), 0)
+end
+
+function teste_edita_e_exclui()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    local campos = preenchido(u)
+    n:envia("/categorias", campos)
+    teste.igual(n:abre("/categorias/1/editar").status, 200)
+    campos["nome"] = "Outro texto"
+    local r = n:envia_por("PUT", "/categorias/1", campos)
+    teste.igual(r.destino, "/categorias/1")
+    teste.igual(categorias.Categoria.onde(nome == "Outro texto").contar(), 1)
+
+    r = n:envia_por("DELETE", "/categorias/1", {})
+    teste.igual(r.destino, "/categorias")
+    teste.igual(categorias.Categoria.contar(), 0)
+    teste.igual(n:abre("/categorias/1").status, 404)
+end
+
+function teste_quem_nao_entrou_nao_ve_nada()
+    local r = teste.navegador():abre("/categorias")
+    teste.confere(r.status == 303 or r.status == 401, "a página abriu sem entrar")
+end
+
+-- O registro da Ana não existe para a Bia: nem para ver, nem para mudar.
+function teste_o_de_outra_pessoa_e_404()
+    local u = pessoa("Ana")
+    navegador_de(u):envia("/categorias", preenchido(u))
+    teste.igual(categorias.Categoria.contar(), 1)
+    local bia = pessoa("Bia")
+    local n = navegador_de(bia)
+    teste.igual(n:abre("/categorias/1").status, 404)
+    teste.igual(n:abre("/categorias/1/editar").status, 404)
+    teste.igual(n:envia_por("PUT", "/categorias/1", preenchido(bia)).status, 404)
+    teste.igual(n:envia_por("DELETE", "/categorias/1", {}).status, 404)
+    teste.igual(categorias.Categoria.onde(dono_id == u.id).contar(), 1)
+    teste.contem(n:abre("/categorias").corpo, "Nenhuma categoria ainda.")
+end
+
+-- As sugeridas só entram uma vez, e não mexem nas que a pessoa já tem.
+function teste_as_sugeridas()
+    local u = pessoa("Ana")
+    local n = navegador_de(u)
+    categorias.Categoria.criar({dono_id = u.id, nome = "Mercado", palavras = "sacolão"})
+    teste.igual(n:envia("/categorias/sugeridas", {}).destino, "/categorias")
+    local quantas = categorias.Categoria.contar()
+    teste.confere(quantas > 5)
+    n:envia("/categorias/sugeridas", {})
+    teste.igual(categorias.Categoria.contar(), quantas)
+    teste.igual(categorias.Categoria.onde(nome == "Mercado" and palavras == "sacolão").contar(), 1)
+end
+
+local function achada(u: contas.Usuario, frase: string): string
+    local c? = categorias.pelas_palavras(categorias.de(u), frase)
+    if c ~= nil then
+        return c.nome
+    end
+    return ""
+end
+
+function teste_as_palavras_acham_a_categoria()
+    local u = pessoa("Ana")
+    navegador_de(u):envia("/categorias/sugeridas", {})
+    teste.igual(achada(u, "Padaria da Esquina"), "Mercado")
+    teste.igual(achada(u, "FARMACIA SAO JOAO"), "Saúde")
+    teste.igual(achada(u, "Auto Posto Avenida"), "Transporte")
+    -- A palavra inteira: a barbearia não é um bar.
+    teste.igual(achada(u, "Barbearia do Zé"), "")
+    teste.igual(achada(u, "Bar do Zé"), "Restaurantes")
+    -- Duas servem: a mais comprida diz mais.
+    teste.igual(achada(u, "Loja de material de construção"), "Moradia")
+    teste.igual(achada(u, "Pagamento 123"), "")
+end

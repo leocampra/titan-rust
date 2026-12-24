@@ -1,0 +1,104 @@
+# O programa no Docker Swarm, atrás de um Traefik que já está no ar. Escrito por
+# `titan gerar implantacao`: é do projeto, mude o que quiser.
+#
+#   titan construir
+#   docker build -t financas:1 .
+#   export IMAGEM=financas:1
+#   export DOMINIO=financas.exemplo.com
+#   export REDE_DO_TRAEFIK=traefik
+#   export SENHA_DO_BANCO=$(openssl rand -hex 24)
+#   export TITAN_SEGREDO=$(openssl rand -base64 48)
+#   export TITAN_SMTP_URL='smtps://usuario:senha@smtp.exemplo.com'
+#   export TITAN_EMAIL_DE='Site <nao-responda@financas.exemplo.com>'
+#   docker stack deploy -c stack.yml financas
+#
+# Guarde os segredos: são os mesmos em toda atualização. Para atualizar, faça
+# outra imagem, com outra etiqueta (IMAGEM=...:2), e rode o mesmo `deploy`: a
+# réplica nova sobe antes de a velha sair. Se a nova não fica de pé, o Swarm
+# volta à anterior.
+#
+# As migrações rodam quando a versão nova sobe, com a velha ainda atendendo:
+# apague uma coluna só na versão seguinte à que parou de usá-la.
+
+services:
+  financas:
+    image: ${IMAGEM:?a imagem do docker build}
+    environment:
+      TITAN_BANCO_URL: postgres://financas:${SENHA_DO_BANCO:?a senha do banco}@financas-banco:5432/financas
+      TITAN_MIGRAR: "1"
+      TITAN_SEGREDO: ${TITAN_SEGREDO:?a chave da sessão}
+      TITAN_URL: https://${DOMINIO:?o endereço do site, sem https}
+      TITAN_ARQUIVOS: disco:/dados/arquivos
+      TITAN_SMTP_URL: ${TITAN_SMTP_URL:?o endereço do SMTP}
+      TITAN_EMAIL_DE: ${TITAN_EMAIL_DE:?o remetente das mensagens}
+      TITAN_PROXIES: 10.0.0.0/8
+      TITAN_ESPERA_AO_PARAR: "5"
+    volumes:
+      - dados:/dados
+      # O resto do sistema de arquivos é só de leitura.
+      - type: tmpfs
+        target: /tmp
+    read_only: true
+    cap_drop: [ALL]
+    networks: [traefik, interna]
+    # Mais que os TITAN_ESPERA_AO_PARAR segundos e o fim das requisições.
+    stop_grace_period: 30s
+    deploy:
+      replicas: 2
+      # O volume é da máquina: num Swarm com mais de uma, prenda o serviço à dela.
+      # placement:
+      #   constraints: [node.hostname == servidor-1]
+      update_config:
+        order: start-first
+        parallelism: 1
+        delay: 5s
+        monitor: 15s
+        failure_action: rollback
+      rollback_config:
+        order: start-first
+      restart_policy:
+        condition: any
+        delay: 3s
+      labels:
+        - traefik.enable=true
+        - traefik.swarm.network=${REDE_DO_TRAEFIK:?a rede em que o Traefik está}
+        # Pelo endereço do serviço: o Swarm tira dele a réplica que vai sair.
+        - traefik.swarm.lbswarm=true
+        - traefik.http.routers.financas.rule=Host(`${DOMINIO:?o endereço do site, sem https}`)
+        - traefik.http.routers.financas.entrypoints=websecure
+        - traefik.http.routers.financas.tls=true
+        # O nome do resolvedor de certificados do seu Traefik, se ele tem um:
+        # - traefik.http.routers.financas.tls.certresolver=letsencrypt
+        - traefik.http.services.financas.loadbalancer.server.port=8000
+
+  # O banco, só na rede da stack. Para usar um que já existe, apague este
+  # serviço e aponte o TITAN_BANCO_URL para ele. O volume é da máquina, e o
+  # backup é por sua conta.
+  financas-banco:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: financas
+      POSTGRES_DB: financas
+      POSTGRES_PASSWORD: ${SENHA_DO_BANCO:?a senha do banco}
+    volumes:
+      - banco:/var/lib/postgresql
+    networks: [interna]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "financas", "-d", "financas"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    deploy:
+      # Nunca dois bancos no mesmo volume.
+      update_config:
+        order: stop-first
+
+networks:
+  interna:
+  traefik:
+    external: true
+    name: ${REDE_DO_TRAEFIK:?a rede em que o Traefik está}
+
+volumes:
+  dados:
+  banco:

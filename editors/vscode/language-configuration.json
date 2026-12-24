@@ -21,7 +21,7 @@
     ["\"", "\""]
   ],
   "indentationRules": {
-    "increaseIndentPattern": "^\\s*(function\\b.*|record\\b.*|if\\b.*\\bthen\\s*$|elseif\\b.*\\bthen\\s*$|else\\s*$|while\\b.*\\bdo\\s*$|for\\b.*\\bdo\\s*$|repeat\\s*$)",
+    "increaseIndentPattern": "^\\s*(function\\b.*|(record|enum|componente|modelo)\\s+\\w+\\s*$|(rotas|grupo|recurso)\\b(?!.*->).*|tarefas\\s*$|match\\b.*|if\\b.*\\bthen\\s*$|elseif\\b.*\\bthen\\s*$|else\\s*$|while\\b.*\\bdo\\s*$|for\\b.*\\bdo\\s*$|repeat\\s*$)",
     "decreaseIndentPattern": "^\\s*(end|elseif\\b.*|else|until\\b.*)\\b"
   }
 }

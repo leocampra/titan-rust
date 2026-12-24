@@ -1,0 +1,84 @@
+-- Os testes da loja (T189): `titan testar`. Cada um roda sozinho, com um
+-- banco vazio só dele, e pede as páginas sem abrir porta nenhuma.
+import catalogo
+import avaliacoes
+import contas
+import json
+import teste
+
+-- O que se confere de cada produto da API.
+record NaApi
+    nome: string
+    centavos: integer
+end
+
+local function xicara(): catalogo.Produto
+    return catalogo.Produto.criar({
+        nome = "Xícara",
+        descricao = "De louça",
+        categoria = "cozinha",
+        centavos = 3290,
+        foto = nil
+    })
+end
+
+-- Um navegador em que entrou quem administra a loja.
+local function da_dona(): teste.Navegador
+    local u = contas.Usuario.criar({nome = "Dona", email = "dona@loja.exemplo", senha_resumo = "", versao_da_sessao = 1})
+    contas.concede(u, "administradores", contas.AdministrarContas)
+    local n = teste.navegador()
+    n:entra(u.id, u.versao_da_sessao)
+    return n
+end
+
+function teste_preco()
+    teste.igual(catalogo.preco(3290), "R$ 32,90")
+    teste.igual(catalogo.preco(5), "R$ 0,05")
+end
+
+function teste_as_telas_e_a_api()
+    local p = xicara()
+    local n = teste.navegador()
+    teste.contem(n:abre("/").corpo, "Xícara")
+    teste.contem(n:abre("/p/" .. p.id).corpo, "R$ 32,90")
+    teste.igual(n:abre("/p/999").status, 404)
+    local api = json.decodifica(n:abre("/api/produtos").corpo) as {NaApi}
+    teste.igual(api, {{nome = "Xícara", centavos = 3290}})
+end
+
+function teste_avaliar()
+    local p = xicara()
+    local n = teste.navegador()
+    local caminho = "/p/" .. p.id .. "/avaliar"
+    local r = n:envia(caminho, {["nome"] = "Bia", ["nota"] = "9", ["comentario"] = ""})
+    teste.igual(r.status, 422)
+    teste.igual(avaliacoes.Avaliacao.contar(), 0)
+
+    local certa = {["nome"] = "Bia", ["nota"] = "4", ["comentario"] = "Gostei"}
+    r = n:envia(caminho, certa)
+    teste.igual(r.destino, "/p/" .. p.id)
+    -- O aviso aparece uma vez só.
+    teste.contem(n:abre("/p/" .. p.id).corpo, "Obrigado pela avaliação, Bia!")
+    r = n:envia(caminho, certa)
+    teste.igual(r.erros["nome"], "você já avaliou este produto")
+    teste.igual(avaliacoes.resumo(avaliacoes.do_produto(p.id)), "Nota 4,0 de 5 (1 avaliação)")
+end
+
+function teste_a_foto_e_de_quem_administra()
+    local p = xicara()
+    local trocar = "/fotos/" .. p.id .. "/trocar"
+    teste.igual(teste.navegador():abre(trocar).destino, "/entrar?volta=%2Ffotos%2F" .. p.id .. "%2Ftrocar")
+
+    local dona = da_dona()
+    local r = dona:envia_arquivo(trocar, {}, "foto", "publico/logo.svg")
+    teste.igual(r.status, 422)
+    r = dona:envia_arquivo(trocar, {}, "foto", "testes/foto.png")
+    teste.igual(r.destino, "/p/" .. p.id)
+    teste.igual(teste.navegador():abre("/fotos/" .. p.id).status, 200)
+end
+
+function teste_o_admin()
+    xicara()
+    teste.contem(da_dona():abre("/admin/produto").corpo, "Xícara")
+    teste.igual(teste.navegador():abre("/admin").status, 303)
+end

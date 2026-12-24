@@ -1,0 +1,10 @@
+<Moldura titulo="Confirmar o e-mail">
+  <section class="conta">
+    <h1>Confirmar o e-mail</h1>
+    <form acao={rota("contas.confirma")}>
+      <input name="passe" type="hidden" value={passe}>
+      {@erro passe}
+      <button>Confirmar que este e-mail é meu</button>
+    </form>
+  </section>
+</Moldura>

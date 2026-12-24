@@ -1,0 +1,189 @@
+//! O banco do outro lado da conexão e o tipo de cada coluna.
+
+/// O tipo de uma coluna, como o `modelo` a declarou (T148).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TipoDb {
+    /// A chave que o banco gera.
+    Id,
+    Inteiro,
+    Float,
+    /// Ponto fixo com `casas` casas: `NUMERIC(28, casas)` no Postgres,
+    /// `DECIMAL(28, casas)` no MySQL e inteiro escalado no SQLite.
+    Decimal {
+        casas: u32,
+    },
+    /// `maximo` vem do `tamanho a..b`.
+    Texto {
+        maximo: Option<u32>,
+    },
+    Booleano,
+    Data,
+    DataHora,
+    /// Um enum sem dados, pelo nome da variante.
+    Enum,
+}
+
+/// O banco do outro lado da conexão.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dialeto {
+    Postgres,
+    Mysql,
+    Sqlite,
+}
+
+impl Dialeto {
+    pub const TODOS: [Dialeto; 3] = [Dialeto::Postgres, Dialeto::Mysql, Dialeto::Sqlite];
+
+    /// O dialeto pelo esquema da URL (`TITAN_BANCO_URL`).
+    pub fn de_url(url: &str) -> Option<Dialeto> {
+        let esquema = url.split(':').next()?;
+        match esquema {
+            "postgres" | "postgresql" => Some(Dialeto::Postgres),
+            "mysql" => Some(Dialeto::Mysql),
+            "sqlite" => Some(Dialeto::Sqlite),
+            _ => None,
+        }
+    }
+
+    /// O dialeto pelo nome, como o `[web] bancos` e o `--banco` o escrevem.
+    pub fn de_nome(nome: &str) -> Option<Dialeto> {
+        Dialeto::TODOS.into_iter().find(|d| d.nome() == nome)
+    }
+
+    pub fn nome(self) -> &'static str {
+        match self {
+            Dialeto::Postgres => "postgres",
+            Dialeto::Mysql => "mysql",
+            Dialeto::Sqlite => "sqlite",
+        }
+    }
+
+    /// Um nome de tabela ou coluna citado: `"nome"`, ou `` `nome` `` no
+    /// MySQL. Os nomes vêm do modelo (identificadores), mas a citação
+    /// dobra a aspa mesmo assim.
+    pub fn cita(self, nome: &str) -> String {
+        let aspa = match self {
+            Dialeto::Mysql => '`',
+            Dialeto::Postgres | Dialeto::Sqlite => '"',
+        };
+        let mut s = String::with_capacity(nome.len() + 2);
+        s.push(aspa);
+        for c in nome.chars() {
+            if c == aspa {
+                s.push(aspa);
+            }
+            s.push(c);
+        }
+        s.push(aspa);
+        s
+    }
+
+    /// O marcador do `n`-ésimo parâmetro (a partir de 1): `$n` no
+    /// Postgres, `?` nos outros (posicional).
+    pub fn parametro(self, n: usize) -> String {
+        match self {
+            Dialeto::Postgres => format!("${n}"),
+            Dialeto::Mysql | Dialeto::Sqlite => "?".to_string(),
+        }
+    }
+
+    /// O tipo da coluna no `CREATE TABLE`, sem `NOT NULL` nem chave.
+    ///
+    /// O texto compara byte a byte nos três (`COLLATE "C"`, `utf8mb4_bin` e
+    /// o `BINARY` do SQLite): a ordem, o `unico` e o `contem` são os mesmos
+    /// em qualquer banco, e distinguem maiúsculas de minúsculas.
+    pub fn tipo_sql(self, tipo: TipoDb) -> String {
+        use Dialeto::*;
+        match (self, tipo) {
+            (Postgres | Mysql, TipoDb::Id | TipoDb::Inteiro) => "BIGINT".into(),
+            (Sqlite, TipoDb::Id | TipoDb::Inteiro | TipoDb::Booleano | TipoDb::DataHora) => {
+                "INTEGER".into()
+            }
+            (Postgres, TipoDb::Float) => "DOUBLE PRECISION".into(),
+            (Mysql, TipoDb::Float) => "DOUBLE".into(),
+            (Sqlite, TipoDb::Float) => "REAL".into(),
+            (Postgres, TipoDb::Decimal { casas }) => format!("NUMERIC(28, {casas})"),
+            (Mysql, TipoDb::Decimal { casas }) => format!("DECIMAL(28, {casas})"),
+            (Sqlite, TipoDb::Decimal { .. }) => "INTEGER".into(),
+            (Postgres, TipoDb::Texto { maximo: Some(n) }) => format!("VARCHAR({n}) COLLATE \"C\""),
+            (Postgres, TipoDb::Texto { maximo: None }) => "TEXT COLLATE \"C\"".into(),
+            (Postgres, TipoDb::Enum) => "VARCHAR(100) COLLATE \"C\"".into(),
+            (Mysql, TipoDb::Texto { maximo: Some(n) }) => {
+                format!("VARCHAR({n}) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
+            }
+            (Mysql, TipoDb::Texto { maximo: None }) => {
+                "LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin".into()
+            }
+            (Mysql, TipoDb::Enum) => {
+                "VARCHAR(100) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin".into()
+            }
+            (Sqlite, TipoDb::Texto { .. } | TipoDb::Enum | TipoDb::Data) => "TEXT".into(),
+            (Postgres, TipoDb::Booleano) => "BOOLEAN".into(),
+            (Mysql, TipoDb::Booleano) => "TINYINT(1)".into(),
+            (Postgres | Mysql, TipoDb::Data) => "DATE".into(),
+            (Postgres, TipoDb::DataHora) => "TIMESTAMPTZ(3)".into(),
+            (Mysql, TipoDb::DataHora) => "DATETIME(3)".into(),
+        }
+    }
+
+    /// A coluna `id` inteira no `CREATE TABLE`: a chave que o banco gera.
+    pub fn id_sql(self) -> &'static str {
+        match self {
+            Dialeto::Postgres => "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+            Dialeto::Mysql => "BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY",
+            // `AUTOINCREMENT`: um id excluído não volta, como nos outros.
+            Dialeto::Sqlite => "INTEGER PRIMARY KEY AUTOINCREMENT",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_nome_cita_e_parametro() {
+        assert_eq!(Dialeto::de_url("postgres://u@h/b"), Some(Dialeto::Postgres));
+        assert_eq!(Dialeto::de_url("postgresql://u@h/b"), Some(Dialeto::Postgres));
+        assert_eq!(Dialeto::de_url("mysql://u@h/b"), Some(Dialeto::Mysql));
+        assert_eq!(Dialeto::de_url("sqlite::memory:"), Some(Dialeto::Sqlite));
+        assert_eq!(Dialeto::de_url("sqlite://dados.db"), Some(Dialeto::Sqlite));
+        assert_eq!(Dialeto::de_url("mongodb://x"), None);
+        assert_eq!(Dialeto::de_nome("mysql"), Some(Dialeto::Mysql));
+        assert_eq!(Dialeto::de_nome("oracle"), None);
+        assert_eq!(Dialeto::Postgres.cita("gasto"), "\"gasto\"");
+        assert_eq!(Dialeto::Mysql.cita("gasto"), "`gasto`");
+        assert_eq!(Dialeto::Sqlite.cita("a\"b"), "\"a\"\"b\"");
+        assert_eq!(Dialeto::Postgres.parametro(3), "$3");
+        assert_eq!(Dialeto::Mysql.parametro(3), "?");
+    }
+
+    #[test]
+    fn tipos_de_coluna() {
+        let casos = [
+            (TipoDb::Inteiro, ["BIGINT", "BIGINT", "INTEGER"]),
+            (TipoDb::Float, ["DOUBLE PRECISION", "DOUBLE", "REAL"]),
+            (TipoDb::Decimal { casas: 2 }, ["NUMERIC(28, 2)", "DECIMAL(28, 2)", "INTEGER"]),
+            (
+                TipoDb::Texto { maximo: Some(60) },
+                [
+                    "VARCHAR(60) COLLATE \"C\"",
+                    "VARCHAR(60) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+                    "TEXT",
+                ],
+            ),
+            (
+                TipoDb::Texto { maximo: None },
+                ["TEXT COLLATE \"C\"", "LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin", "TEXT"],
+            ),
+            (TipoDb::Booleano, ["BOOLEAN", "TINYINT(1)", "INTEGER"]),
+            (TipoDb::Data, ["DATE", "DATE", "TEXT"]),
+            (TipoDb::DataHora, ["TIMESTAMPTZ(3)", "DATETIME(3)", "INTEGER"]),
+        ];
+        for (tipo, esperados) in casos {
+            for (d, esperado) in Dialeto::TODOS.into_iter().zip(esperados) {
+                assert_eq!(d.tipo_sql(tipo), esperado, "{tipo:?} em {d:?}");
+            }
+        }
+    }
+}

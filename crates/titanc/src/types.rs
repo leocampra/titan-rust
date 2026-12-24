@@ -14,6 +14,15 @@ pub enum Type {
     Boolean,
     Integer,
     Float,
+    /// Ponto fixo exato (T146): `titan_runtime::Decimal` no Rust e o
+    /// `Decimal` do `decimal.js` no navegador.
+    Decimal,
+    /// Data civil, sem fuso (T147): `titan_runtime::Data` (dias desde
+    /// 1970-01-01) no Rust e um `Number` com os mesmos dias no navegador.
+    Data,
+    /// Instante em UTC (T147): `titan_runtime::DataHora` (milissegundos desde
+    /// 1970-01-01T00:00:00Z) no Rust e um `Number` no navegador.
+    DataHora,
     String,
     /// Tipo dinâmico do gradual typing: compatível com qualquer outro tipo.
     Value,
@@ -50,6 +59,24 @@ pub enum Type {
     },
     Option {
         base: Box<Type>,
+    },
+    /// O campo de relação de um modelo (T148): `categoria: Categoria` ou
+    /// `gastos: {Gasto}`. Só aparece como tipo de campo; ler o campo dá o
+    /// `base`, por um nó que aborta se a consulta não carregou a relação.
+    /// `titan_runtime::Relacao<T>` no Rust e `undefined` (não carregada)
+    /// no JS.
+    Relacao {
+        base: Box<Type>,
+    },
+    /// Uma consulta de um modelo (T150): `Produto.onde(preco > 10)`. Só vive
+    /// numa local (o programa não escreve o tipo), e só se encadeia até um
+    /// fim que vai ao banco (`todos`, `contar`, `selecionar`...). `grupos` é
+    /// o texto de cada `agrupar`, na ordem (`categoria_id`,
+    /// `tempo.mes(dia)`): vazio, a consulta não é agrupada.
+    /// `titan_db::Consulta` no Rust; o JS não tem banco.
+    Consulta {
+        modelo: String,
+        grupos: Vec<String>,
     },
     /// Tipo que vem do runtime de uma capability: o programa não pode
     /// inspecionar sua representação, só chamar métodos sobre ele.
@@ -92,6 +119,17 @@ impl Type {
             // `Exp` e não terminaria.
             (Type::Sum { name: n1, .. }, Type::Sum { name: n2, .. }) => n1 == n2,
             (Type::Option { base: b1 }, Type::Option { base: b2 }) => b1.equals(b2),
+            (Type::Relacao { base: b1 }, Type::Relacao { base: b2 }) => b1.equals(b2),
+            (
+                Type::Consulta {
+                    modelo: m1,
+                    grupos: g1,
+                },
+                Type::Consulta {
+                    modelo: m2,
+                    grupos: g2,
+                },
+            ) => m1 == m2 && g1 == g2,
             (
                 Type::Opaque {
                     module: m1,

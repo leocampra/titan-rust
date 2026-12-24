@@ -1,0 +1,98 @@
+-- Os componentes do oráculo de render (T138) e o gerador de props. Sem
+-- `main`: é este módulo que o `oraculo.mjs` importa no Node.
+
+import tempo
+
+record Item
+    id: integer
+    nome: string
+    feito: boolean
+    url: string
+end
+
+componente Etiqueta
+    prop texto: string
+    prop forte: boolean  padrao false
+    visao "etiqueta.html"
+end
+
+componente Painel
+    prop titulo: string
+    prop nota: float
+    prop preco: decimal
+    prop dia: data
+    prop itens: {Item}
+    estado lista: {Item} = itens
+    estado aberto: boolean = false
+    estado cliques: integer = 0
+    -- T165: o valor do campo e a caixa marcada chegam pelo evento.
+    estado filtro: string = ""
+    estado so_feitos: boolean = false
+    function alterna()
+        aberto = not aberto
+        cliques = cliques + 1
+        if #lista > 1 then
+            lista[#lista] = lista[1]
+        end
+    end
+    function marca()
+        for i = 1, #lista do
+            lista[i].feito = not lista[i].feito
+        end
+        if #lista % 3 == 0 then
+            lista = {}
+        end
+    end
+    function filtra(valor: string)
+        filtro = valor
+    end
+    function so(marcada: boolean)
+        so_feitos = marcada
+    end
+    visao "painel.html"
+end
+
+local textos: {string} = {"a", "<b>", "&amp;", "\"aspas\"", "'simples'", "ç ü ã", "x > y < z", "", "  espaço  ", "fim&"}
+local enderecos: {string} = {"/i/1", "https://x.com/?a=1&b=2", "javascript:alert(1)", " JAVASCRIPT:x", "data:text/html,x", "mailto:a@b.c", "#topo", "", "java\tscript:x"}
+
+function proximo(x: integer): integer
+    return (x * 75 + 74) % 65537
+end
+
+function gera(semente: integer): Painel
+    local x = proximo(semente * 7 + 3)
+    local itens: {Item} = {}
+    local n = x % 6
+    for k = 1, n do
+        x = proximo(x)
+        local nome = textos[1 + x % #textos]
+        x = proximo(x)
+        local url = enderecos[1 + x % #enderecos]
+        x = proximo(x)
+        itens[#itens + 1] = {id = k * 10 + x % 10, nome = nome .. k, feito = x % 2 == 0, url = url}
+    end
+    x = proximo(x)
+    local preco = ((x % 100000) as decimal) * 0.01 - 3
+    local dia = tempo.soma_dias(tempo.data(1950, 1, 1), x % 40000)
+    return {titulo = textos[1 + x % #textos], nota = (x % 40) / 4, preco = preco, dia = dia, itens = itens}
+end
+
+-- O que o oráculo digita no campo do filtro, na semente `s`.
+function valor_do_filtro(s: integer): string
+    return textos[1 + s % #textos]
+end
+
+-- As páginas de uma semente: a do servidor e as depois dos eventos
+-- `alterna`, `marca`, `filtra` (o valor do campo) e `so` (a caixa marcada).
+function caso(s: integer): string
+    local inst = PainelInstancia.novo(gera(s))
+    local saida = "== caso " .. s .. "\n" .. titan_render_painel(gera(s), "")
+    inst:alterna()
+    saida = saida .. "\n== alterna\n" .. inst:titan_visao("")
+    inst:marca()
+    saida = saida .. "\n== marca\n" .. inst:titan_visao("")
+    inst:filtra(valor_do_filtro(s))
+    saida = saida .. "\n== filtra\n" .. inst:titan_visao("")
+    inst:so(true)
+    return saida .. "\n== so\n" .. inst:titan_visao("")
+end

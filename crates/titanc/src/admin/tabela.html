@@ -1,0 +1,14 @@
+<p class="total">{#se total == 1}1 registro{:senao}{total} registros{/se}</p>
+<div class="rolagem">
+<table>
+  <thead><tr>{#para c em colunas}<th scope="col">{#se c.ordem ~= ""}<button name="ordena" value={c.ordem}>{c.titulo}{c.sinal}</button>{:senao}{c.titulo}{/se}</th>{/para}</tr></thead>
+  <tbody>
+    {#para l em linhas}<tr><td><a href={l.endereco}>{l.id}</a></td>{#para c em l.celulas}<td>{c}</td>{/para}</tr>{/para}
+  </tbody>
+</table>
+</div>
+<div class="paginas">
+  {#se pagina > 1}<button name="pagina" value={pagina - 1}>Anterior</button>{/se}
+  <span>Página {pagina} de {paginas}</span>
+  {#se pagina < paginas}<button name="pagina" value={pagina + 1}>Próxima</button>{/se}
+</div>

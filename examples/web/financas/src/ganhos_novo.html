@@ -1,0 +1,15 @@
+<contas.Moldura titulo="Novo ganho">
+<section class="recurso">
+  <p><a href={rota("ganhos.lista")}>Ganhos</a></p>
+  <h1>Novo ganho</h1>
+  <form acao={rota("ganhos.cria")}>
+    <label for="descricao">De onde veio</label>
+    <input id="descricao" name="descricao" placeholder="Salário">
+    <label for="valor">Valor (R$)</label>
+    <input id="valor" name="valor">
+    <label for="dia">Dia</label>
+    <input id="dia" name="dia" value={hoje}>
+    <button>Gravar</button>
+  </form>
+</section>
+</contas.Moldura>

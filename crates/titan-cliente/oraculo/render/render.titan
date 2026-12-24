@@ -1,0 +1,12 @@
+-- O programa do oráculo de render (T138): imprime, para cada semente, as
+-- três páginas de `painel.caso`. O `oraculo.mjs` confere essas saídas contra
+-- o que o runtime do navegador desenha no DOM (`montar`, cliques e morph).
+
+import painel
+
+function main(args: {string}): integer
+    for s = 1, 300 do
+        print(painel.caso(s))
+    end
+    return 0
+end

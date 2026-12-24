@@ -1,0 +1,25 @@
+[package]
+name = "titan-gpu"
+description = "Executor de GPU do Data Runtime do Titan: o cudf reescrito em Rust, sobre OpenCL (OpenCL::Compute)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+links = "OpenCLCompute"
+
+[dependencies]
+# Mesmo fork do titan-data (ADR 0027). `polars-plan` entra direto porque os
+# tipos do IR (`IR`, `AExpr`, `IRAggExpr`), a `Bitmap` do Arrow e a `Arena`
+# não são reexportados pelo `polars`.
+polars = { path = "../../../polars/crates/polars", features = ["lazy"] }
+polars-plan = { path = "../../../polars/crates/polars-plan" }
+polars-arrow = { path = "../../../polars/crates/polars-arrow" }
+polars-utils = { path = "../../../polars/crates/polars-utils" }
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+# Só para os testes compararem com a CPU operações cujo kernel da CPU fica atrás
+# de feature (`floor_div` exige `round_series`).
+polars = { path = "../../../polars/crates/polars", features = ["lazy", "round_series"] }

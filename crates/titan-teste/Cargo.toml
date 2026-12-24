@@ -1,0 +1,13 @@
+[package]
+name = "titan-teste"
+description = "A capability `teste` da linguagem Titan: as conferências e o corredor do `titan testar`, um processo por teste (Titan Web, Fatia 7)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+titan-runtime = { workspace = true }
+titan-json = { path = "../titan-json" }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "net", "time"] }
+serde_json = "=1.0.157"

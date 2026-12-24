@@ -1,0 +1,54 @@
+import decimal
+
+modelo Produto
+    nome: string       tamanho 1..80
+    categoria: string  tamanho 1..40, indice
+    preco: decimal     casas 2
+    estoque: integer
+end
+
+modelo Pedido
+    cliente: string    tamanho 1..60
+    produto_id: integer
+    quantidade: integer
+    total: decimal     casas 2
+end
+
+record Lista
+    itens: {Produto}
+    total: integer
+end
+
+record NovoPedido
+    cliente: string      tamanho 1..60
+    produto_id: integer
+    quantidade: integer  minimo 1, maximo 100
+end
+
+record Feito
+    id: integer
+    total: decimal
+end
+
+function da_categoria(c: string, quantos: integer): {Produto}
+    return Produto.onde(categoria == c).ordenar(id).limite(quantos).todos()
+end
+
+function lista(c: string): Lista
+    return {itens = da_categoria(c, 20), total = Produto.onde(categoria == c).contar()}
+end
+
+-- O 404 do produto que não existe é o `nil`. A escrita roda numa transação.
+function pede(n: NovoPedido): Feito?
+    local p? = Produto.buscar(n.produto_id)
+    if p ~= nil then
+        local feito = Pedido.criar({
+            cliente = n.cliente,
+            produto_id = p.id,
+            quantidade = n.quantidade,
+            total = p.preco * (n.quantidade as decimal)
+        })
+        return {id = feito.id, total = feito.total}
+    end
+    return nil
+end

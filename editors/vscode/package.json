@@ -12,7 +12,8 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:titan"
+    "onLanguage:titan",
+    "workspaceContains:**/titan.toml"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -34,6 +35,17 @@
         "language": "titan",
         "scopeName": "source.titan",
         "path": "./syntaxes/titan.tmLanguage.json"
+      },
+      {
+        "scopeName": "text.html.titan.visao",
+        "path": "./syntaxes/visao.tmLanguage.json",
+        "injectTo": [
+          "text.html.basic",
+          "text.html.derivative"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.titan": "titan"
+        }
       }
     ],
     "configuration": {
@@ -49,12 +61,15 @@
   },
   "scripts": {
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "test": "node --test test/*.test.js"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.85.0",
-    "typescript": "^5.4.0"
+    "typescript": "^5.4.0",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.2.0"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"

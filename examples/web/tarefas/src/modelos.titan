@@ -1,0 +1,38 @@
+-- Os modelos: os records que entram e saem da API, com as regras de
+-- validação. O servidor confere as regras antes de chamar o controlador e
+-- responde 422 com a mensagem de cada campo; o OpenAPI as documenta.
+
+enum Prioridade
+    Baixa
+    Normal
+    Alta
+end
+
+record Tarefa
+    id: integer
+    titulo: string
+    feita: boolean
+    prioridade: Prioridade
+    etiquetas: {string}
+end
+
+record NovaTarefa
+    titulo: string  tamanho 1..80
+    feita: boolean  padrao false
+    prioridade: Prioridade?
+    etiquetas: {string}  tamanho 0..5
+end
+
+-- O filtro da listagem vem da query: `?feita=true&limite=10`.
+record Filtro
+    feita: boolean?
+    etiqueta: string?
+    limite: integer  minimo 1, maximo 100, padrao 20
+end
+
+
+record Resumo
+    total: integer
+    feitas: integer
+    pendentes: integer
+end

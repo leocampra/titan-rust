@@ -1,0 +1,18 @@
+<ui.Moldura titulo="Trocar a senha">
+  <section class="conta">
+    <h1>Trocar a senha</h1>
+    {#se vale}
+    <form acao={rota("contas.redefine")}>
+      <input name="passe" type="hidden" value={passe}>
+      <label for="nova">Senha nova (pelo menos 12 caracteres)</label>
+      <input id="nova" name="nova" type="password" autocomplete="new-password">
+      <meter data-titan-forca="nova" min="0" max="4" low="2" high="3" optimum="4" aria-label="Força da senha" hidden></meter>
+      <button class="ver" type="button" data-titan-mostra="nova" hidden>Ver a senha</button>
+      {@erro nova}
+      <button>Trocar a senha</button>
+    </form>
+    {:senao}
+    <p>Este link venceu ou já foi usado. <a href={rota("contas.esqueci")}>Peça outro</a>.</p>
+    {/se}
+  </section>
+</ui.Moldura>

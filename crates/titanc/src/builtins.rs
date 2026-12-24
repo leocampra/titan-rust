@@ -15,16 +15,49 @@ pub struct Builtin {
     /// Caminho Rust totalmente qualificado que o codegen emite
     /// (`titan_runtime::print`).
     pub rust_path: &'static str,
-    pub params: &'static [Type],
+    /// Os tipos dos parâmetros. Uma função, e não uma fatia constante,
+    /// porque `{string}` (um `Box`) não cabe num `const`.
+    pub params: fn() -> Vec<Type>,
     pub rettype: Type,
 }
 
-pub const BUILTINS: &[Builtin] = &[Builtin {
-    titan_name: "print",
-    rust_path: "titan_runtime::print",
-    params: &[Type::String],
-    rettype: Type::Nil,
-}];
+fn um_string() -> Vec<Type> {
+    vec![Type::String]
+}
+
+fn lista_de_string() -> Vec<Type> {
+    vec![Type::Array { elem: Box::new(Type::String) }]
+}
+
+pub const BUILTINS: &[Builtin] = &[
+    Builtin {
+        titan_name: "print",
+        rust_path: "titan_runtime::print",
+        params: um_string,
+        rettype: Type::Nil,
+    },
+    // Os três abaixo são do render dos templates (T136): o código que o
+    // desaçúcar da `visao` gera os chama. O prefixo `titan_` os tira do
+    // autocompletar do LSP.
+    Builtin {
+        titan_name: "titan_html",
+        rust_path: "titan_runtime::html::escapa",
+        params: um_string,
+        rettype: Type::String,
+    },
+    Builtin {
+        titan_name: "titan_url",
+        rust_path: "titan_runtime::html::url_segura",
+        params: um_string,
+        rettype: Type::String,
+    },
+    Builtin {
+        titan_name: "titan_junta",
+        rust_path: "titan_runtime::html::junta",
+        params: lista_de_string,
+        rettype: Type::String,
+    },
+];
 
 /// Busca um builtin pelo nome usado no fonte Titan.
 pub fn lookup(titan_name: &str) -> Option<&'static Builtin> {

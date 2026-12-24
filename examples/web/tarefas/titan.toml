@@ -1,0 +1,13 @@
+# Exemplo do Titan Web (Fase 7, Fatia 2): uma API de tarefas em memória.
+#
+#   titan servir examples/web/tarefas      (ou: titan construir; ./tarefas)
+#   curl localhost:8000/api/tarefas
+#   abra http://localhost:8000/docs
+[pacote]
+nome = "tarefas"
+principal = "src/app.titan"
+
+[modulos]
+modelos = "src/modelos.titan"
+controle = "src/controle.titan"
+acesso = "src/acesso.titan"

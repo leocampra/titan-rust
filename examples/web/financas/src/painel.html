@@ -1,0 +1,110 @@
+<contas.Moldura titulo={"Painel de " .. nome_do_mes}>
+<div class="painel">
+  <header class="cabeca">
+    <h1>{nome_do_mes}</h1>
+    <nav class="troca" aria-label="Trocar de mês">
+      <a href={anterior}>Mês anterior</a>
+      {#se proximo ~= nil}<a href={proximo}>Próximo mês</a>{/se}
+    </nav>
+    <p class="acoes"><a class="botao" href={rota("gastos.novo")}>Novo gasto</a> <a class="botao leve" href={rota("ganhos.novo")}>Novo ganho</a></p>
+  </header>
+  {#se aviso ~= nil}<p class="aviso" role="status">{aviso}</p>{/se}
+  {#se sem_categorias}<p class="aviso">Crie as suas <a href={rota("categorias.lista")}>categorias</a>, e os gastos vão sozinhos para elas.</p>{/se}
+
+  <dl class="numeros">
+    <div class="principal"><dt>Saldo do mês</dt><dd>{formata.moeda(saldo, "BRL")}</dd></div>
+    <div><dt><span class="chave ganho"></span>Ganhos</dt><dd>{formata.moeda(ganhos, "BRL")}</dd></div>
+    <div><dt><span class="chave gasto"></span>Gastos</dt><dd>{formata.moeda(gastos, "BRL")}</dd><dd class="nota">{comparacao}</dd></div>
+    <div><dt>Quantos gastos</dt><dd>{quantos}</dd><dd class="nota">{ritmo}</dd></div>
+  </dl>
+
+  {#se vazio}
+    <section class="cartao"><p>Nenhum gasto em {nome_do_mes}. <a href={rota("gastos.novo")}>Lance o primeiro</a>, com a foto do recibo se quiser.</p></section>
+  {:senao}
+    <div class="escolha" role="group" aria-label="Agrupar os gastos">
+      <button type="button" aria-pressed={not por_lugar} onclick={mostra_categorias}>Por categoria</button>
+      <button type="button" aria-pressed={por_lugar} onclick={mostra_lugares}>Por lugar</button>
+    </div>
+    <div class="dupla">
+      <section class="cartao" aria-labelledby="onde">
+        <h2 id="onde">Onde você mais gasta</h2>
+        <ul class="barras">
+          {#se por_lugar}
+            {#para f em lugares}<Barra fatia={f} vezes={false} />{/para}
+          {:senao}
+            {#para f em categorias}<Barra fatia={f} vezes={false} />{/para}
+          {/se}
+        </ul>
+      </section>
+      <section class="cartao" aria-labelledby="frequencia">
+        <h2 id="frequencia">Com que frequência</h2>
+        <ul class="barras">
+          {#se por_lugar}
+            {#para f em lugares_por_vezes}<Barra fatia={f} vezes={true} />{/para}
+          {:senao}
+            {#para f em categorias_por_vezes}<Barra fatia={f} vezes={true} />{/para}
+          {/se}
+        </ul>
+      </section>
+    </div>
+    <section class="cartao" aria-labelledby="semana">
+      <h2 id="semana">Em que dias da semana</h2>
+      <div class="colunas semana">
+        {#para d em semana}
+          <div class="faixa" tabindex="0">
+            <svg class="desenho" width="28" height="164" aria-hidden="true">
+              <text class="valor" x="14" y={156 - d.altura} text-anchor="middle">{d.vezes}</text>
+              {#se d.altura > 0}
+                <rect class="gasto" x="3" y={164 - d.altura} width="22" height={d.altura} rx="4"></rect>
+                <rect class="gasto" x="3" y="160" width="22" height="4"></rect>
+              {/se}
+            </svg>
+            <span class="rotulo">{d.curto}</span>
+            <span class="dica"><strong>{formata.moeda(d.total, "BRL")}</strong> {d.vezes} {#se d.vezes == 1}gasto{:senao}gastos{/se} em {d.nome}</span>
+          </div>
+        {/para}
+      </div>
+    </section>
+  {/se}
+
+  <section class="cartao" aria-labelledby="meses">
+    <h2 id="meses">Ganhos e gastos, mês a mês</h2>
+    <p class="legenda"><span class="chave ganho"></span>Ganhos <span class="chave gasto"></span>Gastos <span class="unidade">em reais</span></p>
+    <div class="grafico">
+      <svg class="eixo" width="100%" height="156" aria-hidden="true">
+        {#para m em marcas}
+          <line x1="56" x2="100%" y1={m.y + 8} y2={m.y + 8}></line>
+          <text x="48" y={m.y + 12} text-anchor="end">{m.texto}</text>
+        {/para}
+      </svg>
+      <div class="colunas">
+        {#para m em meses}
+          <div class="faixa" tabindex="0">
+            <svg class="desenho" width="46" height="148" viewBox="0 0 46 148" preserveAspectRatio="none" aria-hidden="true">
+              {#se m.altura_dos_ganhos > 0}
+                <rect class="ganho" x="0" y={148 - m.altura_dos_ganhos} width="22" height={m.altura_dos_ganhos} rx="4"></rect>
+                <rect class="ganho" x="0" y="145" width="22" height="3"></rect>
+              {/se}
+              {#se m.altura_dos_gastos > 0}
+                <rect class="gasto" x="24" y={148 - m.altura_dos_gastos} width="22" height={m.altura_dos_gastos} rx="4"></rect>
+                <rect class="gasto" x="24" y="145" width="22" height="3"></rect>
+              {/se}
+            </svg>
+            <span class="rotulo">{#se m.escolhido}<strong>{m.curto}</strong>{:senao}{m.curto}{/se}</span>
+            <span class="dica"><span>{m.nome}</span> <span><span class="chave ganho"></span><strong>{formata.moeda(m.ganhos, "BRL")}</strong> ganhos</span> <span><span class="chave gasto"></span><strong>{formata.moeda(m.gastos, "BRL")}</strong> gastos</span></span>
+          </div>
+        {/para}
+      </div>
+    </div>
+    <details>
+      <summary>Ver em tabela</summary>
+      <div class="rola" role="region" aria-labelledby="meses" tabindex="0"><table>
+        <thead><tr><th scope="col">Mês</th><th scope="col">Ganhos</th><th scope="col">Gastos</th><th scope="col">Saldo</th></tr></thead>
+        <tbody>
+          {#para m em meses}<tr><th scope="row">{m.nome}</th><td>{formata.moeda(m.ganhos, "BRL")}</td><td>{formata.moeda(m.gastos, "BRL")}</td><td>{formata.moeda(m.ganhos - m.gastos, "BRL")}</td></tr>{/para}
+        </tbody>
+      </table></div>
+    </details>
+  </section>
+</div>
+</contas.Moldura>

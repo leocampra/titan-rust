@@ -1,0 +1,10 @@
+# Migração 0004_fotos, gerada por `titan migracao criar`.
+# `aplicar` roda as operações de cima para baixo; `reverter` desfaz de
+# baixo para cima, pela inversa de cada uma.
+
+[[operacao]]
+adicionar_coluna = "foto"
+tabela = "produto"
+tipo = "texto"
+maximo = 120
+nulo = true

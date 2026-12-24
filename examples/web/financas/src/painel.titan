@@ -1,0 +1,448 @@
+-- O painel: quanto entrou e saiu no mês, onde a pessoa mais gasta e com que
+-- frequência. As contas são do banco (soma, contagem e agrupamento); daqui saem
+-- prontas as medidas de cada barra, e o navegador só desenha.
+import contas
+import decimal
+import categorias
+import formata
+import gastos
+import ganhos
+import sessao
+import tempo
+import texto
+
+-- Uma linha dos dois gráficos de barras: uma categoria ou um lugar.
+record Fatia
+    nome: string
+    total: decimal
+    vezes: integer
+    media: decimal
+    -- Quanto do total do mês, em %.
+    parte: decimal
+    -- O comprimento da barra, em % da maior.
+    barra_do_total: decimal
+    barra_das_vezes: decimal
+    ligacao: string?
+end
+
+-- Um dia da semana, no gráfico de colunas.
+record DiaDaSemana
+    nome: string
+    curto: string
+    vezes: integer
+    total: decimal
+    altura: integer
+end
+
+record Mes
+    nome: string
+    curto: string
+    ganhos: decimal
+    gastos: decimal
+    altura_dos_ganhos: integer
+    altura_dos_gastos: integer
+    escolhido: boolean
+end
+
+-- Uma linha de referência do gráfico dos meses.
+record Marca
+    texto: string
+    y: integer
+end
+
+record PorCategoria
+    categoria_id: integer?
+    total: decimal
+    vezes: integer
+end
+
+record PorLugar
+    lugar: string
+    total: decimal
+    vezes: integer
+end
+
+record PorDiaDaSemana
+    dia_da_semana: integer
+    total: decimal
+    vezes: integer
+end
+
+record PorMes
+    ano: integer
+    mes: integer
+    total: decimal
+end
+
+-- Uma linha de barras: o nome, a barra, o número, e os detalhes ao passar o
+-- ponteiro ou ao chegar pelo teclado.
+componente Barra
+    prop fatia: Fatia
+    prop vezes: boolean
+    visao "barra.html"
+    estilo "barra.css"
+end
+
+componente Painel
+    prop aviso: string?
+    prop nome_do_mes: string
+    prop anterior: string
+    prop proximo: string?
+    prop ganhos: decimal
+    prop gastos: decimal
+    prop saldo: decimal
+    prop quantos: integer
+    prop ritmo: string
+    prop comparacao: string
+    prop vazio: boolean
+    prop sem_categorias: boolean
+    prop categorias: {Fatia}
+    prop lugares: {Fatia}
+    prop categorias_por_vezes: {Fatia}
+    prop lugares_por_vezes: {Fatia}
+    prop semana: {DiaDaSemana}
+    prop meses: {Mes}
+    prop marcas: {Marca}
+    estado por_lugar: boolean = false
+    function mostra_categorias()
+        por_lugar = false
+    end
+    function mostra_lugares()
+        por_lugar = true
+    end
+    visao "painel.html"
+    estilo "painel.css"
+end
+
+local function em_decimal(n: integer): decimal
+    local um: decimal = 1.0
+    return um * n
+end
+
+-- A altura do desenho das colunas, em pixels.
+local function altura_maxima(): integer
+    return 140
+end
+
+local function proporcao(valor: decimal, maior: decimal, tudo: integer): integer
+    if maior <= 0.00 then
+        return 0
+    end
+    local altura = decimal.para_inteiro(decimal.divide(valor * tudo, maior, 0))
+    if altura == 0 and valor > 0.00 then
+        return 1
+    end
+    return altura
+end
+
+local function porcento(valor: decimal, tudo: decimal): decimal
+    if tudo <= 0.00 then
+        return 0.0
+    end
+    return decimal.divide(valor * 100, tudo, 1)
+end
+
+-- O primeiro número redondo (1, 2 ou 5 seguido de zeros) que, em até quatro
+-- passos, cobre `maior`.
+local function passo_do_eixo(maior: decimal): decimal
+    local base: decimal = 1.00
+    while true do
+        for fator in {1, 2, 5} do
+            if base * fator * 4 >= maior then
+                return base * fator
+            end
+        end
+        base = base * 10
+    end
+    return base
+end
+
+-- As maiores, em ordem; o resto vira uma linha só, "Outras".
+local function resume(lista: {Fatia}, outras: string): {Fatia}
+    if #lista <= 8 then
+        return lista
+    end
+    local saida: {Fatia} = {}
+    local total: decimal = 0.00
+    local vezes = 0
+    local parte: decimal = 0.0
+    for i = 1, #lista do
+        if i <= 7 then
+            saida[#saida + 1] = lista[i]
+        else
+            total = total + lista[i].total
+            vezes = vezes + lista[i].vezes
+            parte = parte + lista[i].parte
+        end
+    end
+    saida[8] = {
+        nome = outras .. " (" .. (#lista - 7) .. ")",
+        total = total,
+        vezes = vezes,
+        media = decimal.divide(total, em_decimal(vezes), 2),
+        parte = parte,
+        barra_do_total = 0.0,
+        barra_das_vezes = 0.0,
+        ligacao = nil
+    }
+    return saida
+end
+
+-- As barras são medidas pela maior da lista já resumida.
+local function com_barras(lista: {Fatia}): {Fatia}
+    local maior: decimal = 0.00
+    local mais_vezes = 0
+    for f in lista do
+        if f.total > maior then
+            maior = f.total
+        end
+        if f.vezes > mais_vezes then
+            mais_vezes = f.vezes
+        end
+    end
+    for i = 1, #lista do
+        lista[i].barra_do_total = porcento(lista[i].total, maior)
+        lista[i].barra_das_vezes = porcento(em_decimal(lista[i].vezes), em_decimal(mais_vezes))
+    end
+    return lista
+end
+
+local function por_vezes(lista: {Fatia}): {Fatia}
+    local ordenada: {Fatia} = {}
+    for f in lista do
+        local onde = #ordenada + 1
+        while onde > 1 and ordenada[onde - 1].vezes < f.vezes do
+            onde = onde - 1
+        end
+        ordenada[#ordenada + 1] = f
+        local i = #ordenada
+        while i > onde do
+            ordenada[i] = ordenada[i - 1]
+            i = i - 1
+        end
+        ordenada[onde] = f
+    end
+    return ordenada
+end
+
+local function das_categorias(u: contas.Usuario, inicio: data, fim: data, tudo: decimal): {Fatia}
+    local nomes: {integer: string} = {}
+    for c in categorias.de(u) do
+        nomes[c.id] = c.nome
+    end
+    local grupos: {PorCategoria} = gastos.Gasto.onde(dono_id == u.id and dia >= inicio and dia < fim)
+        .agrupar(categoria_id).ordenar_desc(soma(valor))
+        .selecionar({categoria_id = categoria_id, total = soma(valor), vezes = contar()})
+    local lista: {Fatia} = {}
+    for g in grupos do
+        local nome = "Sem categoria"
+        local ligacao = rota("gastos.lista") .. "?mes=" .. inicio .. "&sem=true"
+        local qual? = g.categoria_id
+        if qual ~= nil then
+            local achado? = nomes[qual]
+            if achado ~= nil then
+                nome = achado
+            end
+            ligacao = rota("gastos.lista") .. "?mes=" .. inicio .. "&categoria=" .. qual
+        end
+        lista[#lista + 1] = {
+            nome = nome,
+            total = g.total,
+            vezes = g.vezes,
+            media = decimal.divide(g.total, em_decimal(g.vezes), 2),
+            parte = porcento(g.total, tudo),
+            barra_do_total = 0.0,
+            barra_das_vezes = 0.0,
+            ligacao = ligacao
+        }
+    end
+    return lista
+end
+
+local function dos_lugares(u: contas.Usuario, inicio: data, fim: data, tudo: decimal): {Fatia}
+    local grupos: {PorLugar} = gastos.Gasto.onde(dono_id == u.id and dia >= inicio and dia < fim)
+        .agrupar(lugar).ordenar_desc(soma(valor)).limite(500)
+        .selecionar({lugar = lugar, total = soma(valor), vezes = contar()})
+    local lista: {Fatia} = {}
+    for g in grupos do
+        lista[#lista + 1] = {
+            nome = g.lugar,
+            total = g.total,
+            vezes = g.vezes,
+            media = decimal.divide(g.total, em_decimal(g.vezes), 2),
+            parte = porcento(g.total, tudo),
+            barra_do_total = 0.0,
+            barra_das_vezes = 0.0,
+            ligacao = nil
+        }
+    end
+    return lista
+end
+
+local function da_semana(u: contas.Usuario, inicio: data, fim: data): {DiaDaSemana}
+    local nomes = {"segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo"}
+    local curtos = {"seg", "ter", "qua", "qui", "sex", "sáb", "dom"}
+    local dias: {DiaDaSemana} = {}
+    for i = 1, 7 do
+        dias[i] = {nome = nomes[i], curto = curtos[i], vezes = 0, total = 0.00, altura = 0}
+    end
+    local grupos: {PorDiaDaSemana} = gastos.Gasto.onde(dono_id == u.id and dia >= inicio and dia < fim)
+        .agrupar(tempo.dia_da_semana(dia))
+        .selecionar({dia_da_semana = tempo.dia_da_semana(dia), total = soma(valor), vezes = contar()})
+    local mais = 0
+    for g in grupos do
+        dias[g.dia_da_semana].vezes = g.vezes
+        dias[g.dia_da_semana].total = g.total
+        if g.vezes > mais then
+            mais = g.vezes
+        end
+    end
+    for i = 1, 7 do
+        dias[i].altura = proporcao(em_decimal(dias[i].vezes), em_decimal(mais), altura_maxima())
+    end
+    return dias
+end
+
+local function do_mes(lista: {PorMes}, d: data): decimal
+    for x in lista do
+        if x.ano == tempo.ano(d) and x.mes == tempo.mes(d) then
+            return x.total
+        end
+    end
+    return 0.00
+end
+
+local function compara(agora: decimal, antes: decimal, mes_de_antes: string): string
+    if antes <= 0.00 then
+        return "Nada lançado em " .. mes_de_antes
+    end
+    local diferenca = agora - antes
+    if diferenca == 0.00 then
+        return "Igual a " .. mes_de_antes
+    end
+    if diferenca > 0.00 then
+        return formata.moeda(diferenca, "BRL") .. " a mais que em " .. mes_de_antes
+    end
+    return formata.moeda(-diferenca, "BRL") .. " a menos que em " .. mes_de_antes
+end
+
+-- Uma casa decimal, menos quando ela é zero: "1,3" e "2".
+local function curto(a: integer, b: integer): string
+    local escrito = formata.numero(decimal.divide(em_decimal(a), em_decimal(b), 1), 1)
+    if texto.termina_com(escrito, ",0") then
+        return texto.sub(escrito, 1, #escrito - 2)
+    end
+    return escrito
+end
+
+-- "Um a cada 1,3 dias": os dias que já passaram do mês, pelos gastos.
+local function calcula_ritmo(quantos: integer, inicio: data, fim: data, hoje: data): string
+    if quantos == 0 then
+        return "Nenhum gasto"
+    end
+    local dias = tempo.dias_entre(inicio, fim)
+    if hoje >= inicio and hoje < fim then
+        dias = tempo.dias_entre(inicio, hoje) + 1
+    end
+    if quantos >= dias then
+        return curto(quantos, dias) .. " por dia"
+    end
+    return "Um a cada " .. curto(dias, quantos) .. " dias"
+end
+
+function mostra(u: contas.Usuario, mes: data?): Painel
+    return monta(u, mes, tempo.hoje("America/Sao_Paulo"), sessao.aviso())
+end
+
+-- O painel de um mês, visto de `hoje`: os testes escolhem o dia.
+function monta(u: contas.Usuario, mes: data?, hoje: data, aviso: string?): Painel
+    local este_mes = tempo.inicio_do_mes(hoje)
+    local inicio = este_mes
+    if mes ~= nil then
+        inicio = tempo.inicio_do_mes(mes)
+    end
+    local fim = tempo.soma_meses(inicio, 1)
+    local desde = tempo.soma_meses(inicio, -5)
+
+    local ganhos_por_mes: {PorMes} = ganhos.Ganho.onde(dono_id == u.id and dia >= desde and dia < fim)
+        .agrupar(tempo.ano(dia), tempo.mes(dia))
+        .selecionar({ano = tempo.ano(dia), mes = tempo.mes(dia), total = soma(valor)})
+    local gastos_por_mes: {PorMes} = gastos.Gasto.onde(dono_id == u.id and dia >= desde and dia < fim)
+        .agrupar(tempo.ano(dia), tempo.mes(dia))
+        .selecionar({ano = tempo.ano(dia), mes = tempo.mes(dia), total = soma(valor)})
+
+    local maior: decimal = 0.00
+    for x in ganhos_por_mes do
+        if x.total > maior then
+            maior = x.total
+        end
+    end
+    for x in gastos_por_mes do
+        if x.total > maior then
+            maior = x.total
+        end
+    end
+    local passo = passo_do_eixo(maior)
+    local topo = passo
+    while topo < maior do
+        topo = topo + passo
+    end
+    local marcas: {Marca} = {}
+    local marca: decimal = 0.00
+    while marca <= topo do
+        marcas[#marcas + 1] = {
+            texto = formata.numero(marca, 0),
+            y = altura_maxima() - proporcao(marca, topo, altura_maxima())
+        }
+        marca = marca + passo
+    end
+
+    local curtos = {"jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez"}
+    local meses: {Mes} = {}
+    for i = 0, 5 do
+        local d = tempo.soma_meses(desde, i)
+        local entrou = do_mes(ganhos_por_mes, d)
+        local saiu = do_mes(gastos_por_mes, d)
+        meses[#meses + 1] = {
+            nome = gastos.nome_do_mes(d),
+            curto = curtos[tempo.mes(d)],
+            ganhos = entrou,
+            gastos = saiu,
+            altura_dos_ganhos = proporcao(entrou, topo, altura_maxima()),
+            altura_dos_gastos = proporcao(saiu, topo, altura_maxima()),
+            escolhido = i == 5
+        }
+    end
+
+    local entrou = do_mes(ganhos_por_mes, inicio)
+    local saiu = do_mes(gastos_por_mes, inicio)
+    local antes = tempo.soma_meses(inicio, -1)
+    local quantos = gastos.Gasto.onde(dono_id == u.id and dia >= inicio and dia < fim).contar()
+    local por_categoria = das_categorias(u, inicio, fim, saiu)
+    local por_lugar = dos_lugares(u, inicio, fim, saiu)
+    local proximo: string? = nil
+    if fim <= este_mes then
+        proximo = rota("painel.mostra") .. "?mes=" .. fim
+    end
+    return {
+        aviso = aviso,
+        nome_do_mes = gastos.nome_do_mes(inicio),
+        anterior = rota("painel.mostra") .. "?mes=" .. antes,
+        proximo = proximo,
+        ganhos = entrou,
+        gastos = saiu,
+        saldo = entrou - saiu,
+        quantos = quantos,
+        ritmo = calcula_ritmo(quantos, inicio, fim, hoje),
+        comparacao = compara(saiu, do_mes(gastos_por_mes, antes), gastos.nome_do_mes(antes)),
+        vazio = quantos == 0,
+        sem_categorias = not categorias.Categoria.onde(dono_id == u.id).existe(),
+        categorias = com_barras(resume(por_categoria, "Outras")),
+        lugares = com_barras(resume(por_lugar, "Outros")),
+        categorias_por_vezes = com_barras(resume(por_vezes(por_categoria), "Outras")),
+        lugares_por_vezes = com_barras(resume(por_vezes(por_lugar), "Outros")),
+        semana = da_semana(u, inicio, fim),
+        meses = meses,
+        marcas = marcas
+    }
+end

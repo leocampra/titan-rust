@@ -60,7 +60,9 @@ pub struct Token {
 pub enum TokenKind {
     // Literais
     Integer(i64),
-    Float(f64),
+    /// O valor e o texto como foi escrito: um literal num lugar que espera
+    /// `decimal` (T146) é lido do texto, sem passar pelo float.
+    Float(f64, String),
     String(String),
     Name(String),
 
@@ -433,7 +435,7 @@ impl<'a> Lexer<'a> {
 
         if is_float {
             text.parse::<f64>()
-                .map(TokenKind::Float)
+                .map(|v| TokenKind::Float(v, text.clone()))
                 .map_err(|_| LexError {
                     message: "número malformado.".to_string(),
                     loc: start,
@@ -848,8 +850,8 @@ mod tests {
     #[test]
     fn distingue_inteiro_de_float() {
         assert_eq!(kinds("42"), vec![TokenKind::Integer(42), TokenKind::Eof]);
-        assert_eq!(kinds("2.5"), vec![TokenKind::Float(2.5), TokenKind::Eof]);
-        assert_eq!(kinds("1e10"), vec![TokenKind::Float(1e10), TokenKind::Eof]);
+        assert_eq!(kinds("2.5"), vec![TokenKind::Float(2.5, "2.5".into()), TokenKind::Eof]);
+        assert_eq!(kinds("1e10"), vec![TokenKind::Float(1e10, "1e10".into()), TokenKind::Eof]);
     }
 
     #[test]

@@ -1,0 +1,31 @@
+[package]
+name = "titan-db"
+description = "Banco do Titan Web: um pool por dialeto (sqlx), a árvore de consulta e o SQL de Postgres, MySQL e SQLite."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Os drivers entram só se pedidos: o projeto gerado liga os de `[web] bancos`
+# (com `default-features = false`). O padrão serve aos testes do workspace.
+default = ["sqlite"]
+sqlite = ["sqlx/sqlite-bundled"]
+# TLS com rustls: o banco remoto de produção pede, e o MySQL 8 sem TLS só
+# autentica (`caching_sha2_password`) com a troca de chave RSA.
+postgres = ["sqlx/postgres", "sqlx/rust_decimal", "sqlx/time", "sqlx/tls-rustls-ring-webpki", "dep:rust_decimal", "dep:time"]
+mysql = ["sqlx/mysql", "sqlx/rust_decimal", "sqlx/time", "sqlx/tls-rustls-ring-webpki", "dep:rust_decimal", "dep:time"]
+
+[dependencies]
+titan-runtime = { workspace = true }
+titan-esquema = { path = "../titan-esquema" }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio"] }
+rust_decimal = { version = "1", default-features = false, features = ["std"], optional = true }
+time = { version = "0.3", default-features = false, features = ["std"], optional = true }
+# A conexão única do processo (`OnceCell`); o sqlx já traz o tokio.
+# `rt` para o `task_local!` da transação de cada requisição (T152); `time`
+# para o limite da espera pela vez no SQLite.
+tokio = { version = "1", default-features = false, features = ["sync", "rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }

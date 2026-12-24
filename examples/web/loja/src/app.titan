@@ -1,0 +1,124 @@
+-- O módulo principal: as rotas. Um programa com `rotas` não declara `main`:
+-- o servidor gerado é o ponto de entrada.
+import web
+import sessao
+import catalogo
+import avaliacoes
+import fotos
+import telas
+import paginas
+import contas
+
+rotas web
+    erro -> paginas.erro
+    get "/" -> inicio como tela
+    get "/p/{id}" -> detalhe como tela
+    get "/p/{id}/avaliar" -> avaliar
+    post "/p/{id}/avaliar" -> avalia
+    get "/sobre" -> sobre
+    get "/fotos/{id}" -> fotos.mostra
+    -- A administração dos produtos, das avaliações e das contas (T182), e a
+    -- foto, que é da loja: só para quem tem a permissão.
+    admin "/admin" -> contas.e_admin
+    grupo "/fotos" com contas.exige_admin
+        get "/{id}/trocar" -> fotos.trocar
+        post "/{id}/trocar" -> fotos.troca
+    end
+end
+
+rotas api "/api"
+    get "/produtos" -> catalogo.todos
+end
+
+function inicio(): telas.Inicio
+    local produtos = catalogo.todos()
+    return {produtos = produtos, total = #produtos, aviso = aviso()}
+end
+
+-- `nil` vira 404. O aviso é o flash de quem acabou de avaliar. O usuário é
+-- opcional: sem login, a página é a mesma, sem os atalhos.
+function detalhe(u: contas.Usuario?, id: integer): telas.Detalhe?
+    local administra = false
+    if u ~= nil then
+        administra = contas.e_admin(u)
+    end
+    local achado? = catalogo.busca(id)
+    if achado ~= nil then
+        return {
+            produto = achado,
+            relacionados = catalogo.relacionados(achado),
+            opinioes = avaliacoes.do_produto(achado.id),
+            aviso = aviso(),
+            administra = administra
+        }
+    end
+    return nil
+end
+
+local function aviso(): string
+    local texto? = sessao.aviso()
+    if texto ~= nil then
+        return texto
+    end
+    return ""
+end
+
+function avaliar(u: contas.Usuario?, id: integer): paginas.Avaliar?
+    local quem = ""
+    if u ~= nil then
+        quem = u.nome
+    end
+    local achado? = catalogo.busca(id)
+    if achado ~= nil then
+        return {produto = achado, quem = quem}
+    end
+    return nil
+end
+
+-- O envio do formulário (T168). As regras do `NovaAvaliacao` o servidor
+-- confere antes de chegar aqui (e o navegador, antes de enviar); o que só o
+-- banco sabe, uma avaliação por nome em cada produto, volta como erro do
+-- campo, no mesmo lugar. Deu certo: o aviso e o 303 para o detalhe (PRG).
+function avalia(id: integer, a: avaliacoes.NovaAvaliacao): web.Resposta
+    if catalogo.busca(id) == nil then
+        return web.status(404)
+    end
+    if avaliacoes.ja_avaliou(id, a.nome) then
+        return web.invalido({["nome"] = "você já avaliou este produto"})
+    end
+    avaliacoes.cria(id, a)
+    sessao.avisa("Obrigado pela avaliação, " .. a.nome .. "!")
+    return web.redireciona(rota("detalhe", id))
+end
+
+function sobre(): paginas.Sobre
+    return {versao = "0.1"}
+end
+
+-- As contas (titan gerar autenticacao): quem não entrou e abre uma rota que
+-- recebe o `contas.Usuario` vai para /entrar, e volta depois.
+rotas web
+    usuario -> contas.atual
+    get "/entrar" -> contas.entrar
+    post "/entrar" -> contas.entra
+    get "/cadastrar" -> contas.cadastrar
+    post "/cadastrar" -> contas.cadastra
+    post "/sair" -> contas.sai
+    get "/conta" -> contas.conta
+    post "/conta/senha" -> contas.troca_senha
+    post "/conta/sair-de-todos" -> contas.sai_de_todos
+    post "/conta/confirmacao" -> contas.reenvia
+    get "/esqueci" -> contas.esqueci
+    post "/esqueci" -> contas.pede_senha
+    get "/redefinir" -> contas.redefinir
+    post "/redefinir" -> contas.redefine
+    get "/confirmar" -> contas.confirmar
+    post "/confirmar" -> contas.confirma
+end
+
+-- Os e-mails das contas, pela fila.
+tarefas
+    contas_confirmacao -> contas.envia_confirmacao
+    contas_redefinicao -> contas.envia_redefinicao
+    contas_senha_trocada -> contas.avisa_senha_trocada
+end

@@ -1,0 +1,349 @@
+.painel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+
+  & h1 {
+    margin: 0;
+    font-size: 1.5rem;
+  }
+
+  & h1::first-letter {
+    text-transform: uppercase;
+  }
+
+  & h2 {
+    margin: 0 0 0.75rem;
+    font-size: 1rem;
+  }
+
+  & a {
+    color: var(--destaque);
+  }
+
+  & .aviso {
+    margin: 0;
+    padding: 0.75rem;
+    background: var(--aviso);
+    border-radius: 8px;
+  }
+}
+
+.cabeca {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.25rem;
+  align-items: center;
+
+  & .troca {
+    display: flex;
+    gap: 1rem;
+  }
+
+  & .acoes {
+    display: flex;
+    gap: 0.5rem;
+    margin: 0 0 0 auto;
+  }
+}
+
+.painel .botao {
+  padding: 0.5rem 1rem;
+  color: var(--superficie);
+  background: var(--destaque);
+  border: 1px solid var(--destaque);
+  border-radius: 6px;
+  text-decoration: none;
+}
+
+.painel .botao.leve {
+  color: var(--destaque);
+  background: transparent;
+}
+
+.numeros {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 1rem;
+  margin: 0;
+
+  & > div {
+    padding: 1rem;
+    background: var(--superficie);
+    border: 1px solid var(--linha);
+    border-radius: 12px;
+  }
+
+  & dt {
+    color: var(--tinta-2);
+    font-size: 0.875rem;
+  }
+
+  & dd {
+    margin: 0.25rem 0 0;
+    font-size: 1.375rem;
+    font-weight: 600;
+  }
+
+  & .principal dd {
+    font-size: 1.75rem;
+  }
+
+  & .nota {
+    font-size: 0.8125rem;
+    font-weight: 400;
+    color: var(--tinta-2);
+  }
+}
+
+.chave {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 0.375rem;
+  border-radius: 3px;
+
+  &.ganho {
+    background: var(--ganho);
+  }
+
+  &.gasto {
+    background: var(--gasto);
+  }
+}
+
+.escolha {
+  display: inline-flex;
+  justify-self: start;
+  gap: 2px;
+  padding: 3px;
+  background: var(--linha);
+  border-radius: 8px;
+
+  & button {
+    padding: 0.375rem 0.875rem;
+    font: inherit;
+    font-size: 0.875rem;
+    color: var(--tinta);
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  & button[aria-pressed="true"] {
+    background: var(--superficie);
+    font-weight: 600;
+  }
+}
+
+.dupla {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+  gap: 1rem;
+}
+
+.cartao {
+  padding: 1rem;
+  background: var(--superficie);
+  border: 1px solid var(--linha);
+  border-radius: 12px;
+
+  & table {
+    width: 100%;
+    margin-top: 0.5rem;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+  }
+
+  & th,
+  & td {
+    padding: 0.375rem 0.5rem;
+    text-align: right;
+    border-bottom: 1px solid var(--linha);
+    font-weight: 400;
+  }
+
+  & th:first-child {
+    text-align: left;
+  }
+
+  & thead th {
+    color: var(--tinta-2);
+    font-size: 0.875rem;
+  }
+
+  & details {
+    margin-top: 0.75rem;
+  }
+
+  & .rola {
+    overflow-x: auto;
+  }
+
+  & .rola th,
+  & .rola td {
+    white-space: nowrap;
+  }
+}
+
+.barras {
+  display: grid;
+  grid-template-columns: fit-content(9rem) minmax(0, 1fr) auto;
+  column-gap: 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.legenda {
+  margin: 0 0 0.5rem;
+  font-size: 0.875rem;
+
+  & .chave.gasto {
+    margin-left: 0.75rem;
+  }
+
+  & .unidade {
+    margin-left: 0.75rem;
+    color: var(--tinta-2);
+  }
+}
+
+.grafico {
+  position: relative;
+
+  & .colunas {
+    margin-left: 56px;
+  }
+}
+
+.eixo {
+  position: absolute;
+  inset: 0 0 auto 0;
+
+  & line {
+    stroke: var(--linha);
+    stroke-width: 1;
+  }
+
+  & text {
+    fill: var(--tinta-2);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.colunas {
+  position: relative;
+  display: flex;
+
+  & .faixa {
+    position: relative;
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    border-radius: 6px;
+  }
+
+  & .desenho {
+    display: block;
+    max-width: 100%;
+  }
+
+  & .ganho {
+    fill: var(--ganho);
+  }
+
+  & .gasto {
+    fill: var(--gasto);
+  }
+
+  & .valor {
+    fill: var(--tinta);
+    font-size: 12px;
+  }
+
+  & .rotulo {
+    padding: 0.25rem 0;
+    font-size: 0.8125rem;
+    color: var(--tinta-2);
+  }
+
+  & .dica {
+    position: absolute;
+    z-index: 2;
+    bottom: calc(100% - 1rem);
+    left: 50%;
+    width: max-content;
+    max-width: 12rem;
+    padding: 0.5rem 0.75rem;
+    font-size: 0.875rem;
+    color: var(--tinta);
+    background: var(--superficie);
+    border: 1px solid var(--linha);
+    border-radius: 8px;
+    box-shadow: 0 4px 16px rgb(0 0 0 / 0.16);
+    transform: translateX(-50%);
+    display: none;
+    pointer-events: none;
+  }
+
+  & .dica > span {
+    display: block;
+  }
+
+  & .dica .chave {
+    display: inline-block;
+  }
+
+  & .faixa:first-child .dica {
+    left: 0;
+    transform: none;
+  }
+
+  & .faixa:last-child .dica {
+    left: auto;
+    right: 0;
+    transform: none;
+  }
+
+  & .faixa:hover,
+  & .faixa:focus {
+    background: color-mix(in srgb, var(--tinta) 6%, transparent);
+  }
+
+  & .faixa:hover .dica,
+  & .faixa:focus .dica {
+    display: block;
+  }
+}
+
+/* Na tela estreita, a dica fica no meio do gráfico, e não da coluna: cabe
+   sempre. */
+@media (max-width: 40rem) {
+  .barras {
+    grid-template-columns: fit-content(7rem) minmax(0, 1fr) auto;
+  }
+
+  .grafico .desenho {
+    max-width: 80%;
+  }
+
+  .colunas .faixa {
+    position: static;
+  }
+
+  .colunas .faixa .dica,
+  .colunas .faixa:first-child .dica,
+  .colunas .faixa:last-child .dica {
+    left: 0;
+    right: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    margin-inline: auto;
+    transform: none;
+  }
+}

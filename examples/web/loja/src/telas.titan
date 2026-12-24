@@ -1,0 +1,27 @@
+-- As telas: o servidor desenha a primeira página, e o navegador troca uma
+-- pela outra sem recarregar, pedindo só as props.
+import catalogo
+import ui
+import carrinho
+import avaliacoes
+
+componente Inicio
+    prop produtos: {catalogo.Produto}
+    prop total: integer
+    -- O flash de quem acabou de entrar, sair ou criar a conta, ou vazio.
+    prop aviso: string
+    visao "inicio.html"
+    estilo "inicio.css"
+end
+
+componente Detalhe
+    prop produto: catalogo.Produto
+    prop relacionados: {catalogo.Produto}
+    prop opinioes: {avaliacoes.Avaliacao}
+    -- O flash da avaliação gravada, ou vazio.
+    prop aviso: string
+    -- Quem administra a loja vê os atalhos; as rotas conferem de novo.
+    prop administra: boolean
+    visao "detalhe.html"
+    estilo "detalhe.css"
+end

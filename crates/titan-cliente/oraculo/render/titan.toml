@@ -1,0 +1,6 @@
+[pacote]
+nome = "render"
+principal = "render.titan"
+
+[modulos]
+painel = "painel.titan"

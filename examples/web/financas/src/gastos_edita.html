@@ -1,0 +1,21 @@
+<contas.Moldura titulo="Editar o gasto">
+<section class="recurso">
+  <p><a href={rota("gastos.mostra", gasto.id)}>Voltar</a></p>
+  <h1>Editar o gasto</h1>
+  <form acao={rota("gastos.atualiza", gasto.id)}>
+    <label for="lugar">Lugar</label>
+    <input id="lugar" name="lugar" value={gasto.lugar} autocomplete="off">
+    <label for="valor">Valor (R$)</label>
+    <input id="valor" name="valor" value={gasto.valor}>
+    <label for="dia">Dia</label>
+    <input id="dia" name="dia" value={gasto.dia}>
+    <label for="descricao">O que foi (opcional)</label>
+    <input id="descricao" name="descricao" value={gasto.descricao}>
+    <label for="categoria_id">Categoria</label>
+    <select id="categoria_id" name="categoria_id"><option value="">Sem categoria</option>{#para o em opcoes_de_categoria}<option value={o.id} selected={o.escolhida}>{o.texto}</option>{/para}</select>
+    <label for="recibo">{#se gasto.recibo == nil}Recibo (opcional){:senao}Trocar o recibo (opcional){/se}: foto ou PDF, até 5 MB</label>
+    <input id="recibo" name="recibo" type="file">
+    <button>Gravar</button>
+  </form>
+</section>
+</contas.Moldura>

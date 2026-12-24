@@ -1,0 +1,5 @@
+/build/
+/.titan/
+/financas
+*.db
+*.db-*

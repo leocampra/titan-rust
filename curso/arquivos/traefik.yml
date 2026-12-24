@@ -1,0 +1,41 @@
+# Um Traefik para um servidor novo: recebe tudo nas portas 80 e 443, tira o
+# certificado do Let's Encrypt e entrega a cada site pelo endereço dele.
+#
+#   docker swarm init
+#   docker network create --driver overlay traefik
+#   EMAIL=voce@exemplo.com docker stack deploy -c traefik.yml traefik
+#
+# No stack.yml do seu sistema: REDE_DO_TRAEFIK=traefik, e tire o comentário da
+# linha `tls.certresolver=letsencrypt`. O domínio já tem de apontar para este
+# servidor, com as portas 80 e 443 abertas.
+services:
+  traefik:
+    image: traefik:v3.7
+    command:
+      - --providers.swarm=true
+      - --providers.swarm.exposedByDefault=false
+      - --providers.swarm.network=traefik
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.letsencrypt.acme.email=${EMAIL:?o seu e-mail, para os avisos do certificado}
+      - --certificatesresolvers.letsencrypt.acme.storage=/certificados/acme.json
+      - --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web
+    ports:
+      - {target: 80, published: 80, mode: host}
+      - {target: 443, published: 443, mode: host}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - certificados:/certificados
+    networks: [traefik]
+    deploy:
+      placement:
+        constraints: [node.role == manager]
+
+networks:
+  traefik:
+    external: true
+
+volumes:
+  certificados:

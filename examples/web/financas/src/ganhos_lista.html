@@ -1,0 +1,28 @@
+<contas.Moldura titulo="Ganhos">
+<section class="recurso">
+  <h1>Ganhos</h1>
+  {#se aviso ~= nil}<p class="aviso" role="status">{aviso}</p>{/se}
+  <p><a class="botao" href={rota("ganhos.novo")}>Novo ganho</a></p>
+  {#se #ganhos == 0}
+    <p>Nada por aqui ainda.</p>
+  {:senao}
+    <div class="rolagem">
+    <table>
+      <thead><tr><th scope="col">Dia</th><th scope="col">De onde veio</th><th scope="col" class="numero">Valor</th></tr></thead>
+      <tbody>
+        {#para ganho em ganhos}
+          <tr><td>{formata.data(ganho.dia)}</td><td><a href={rota("ganhos.mostra", ganho.id)}>{ganho.descricao}</a></td><td class="numero">{formata.moeda(ganho.valor, "BRL")}</td></tr>
+        {/para}
+      </tbody>
+    </table>
+    </div>
+    {#se paginas > 1}
+    <nav class="paginas" aria-label="Páginas">
+      {#se pagina > 1}<a href={rota("ganhos.lista") .. "?pagina=" .. (pagina - 1)}>Anterior</a>{/se}
+      <span>Página {pagina} de {paginas}</span>
+      {#se pagina < paginas}<a href={rota("ganhos.lista") .. "?pagina=" .. (pagina + 1)}>Próxima</a>{/se}
+    </nav>
+    {/se}
+  {/se}
+</section>
+</contas.Moldura>

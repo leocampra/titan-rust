@@ -1,0 +1,141 @@
+-- Os testes das contas (titan gerar autenticacao): `titan testar contas`.
+-- São do programa, como o módulo: mudou uma regra, mude o teste dela.
+import contas
+import senha
+import teste
+
+local function cadastro(): {string: string}
+    return {["nome"] = "Ana", ["email"] = "Ana@Exemplo.com", ["senha"] = "uma frase bem comprida"}
+end
+
+local function entrada(palavra: string): {string: string}
+    return {["email"] = "ana@exemplo.com", ["senha"] = palavra}
+end
+
+-- A Ana direto no banco, para os testes que não são do cadastro.
+local function ana(): contas.Usuario
+    return contas.Usuario.criar({
+        nome = "Ana",
+        email = "ana@exemplo.com",
+        senha_resumo = senha.resumo("uma frase bem comprida"),
+        versao_da_sessao = 1
+    })
+end
+
+function teste_cadastrar_entra_e_o_link_confirma_o_email()
+    local n = teste.navegador()
+    local r = n:envia("/cadastrar", cadastro())
+    teste.igual(r.status, 303)
+
+    -- Já entrou, e o e-mail foi guardado em minúsculas.
+    r = n:abre("/conta")
+    teste.igual(r.status, 200)
+    teste.contem(r.corpo, "ana@exemplo.com")
+
+    -- O link abre uma página, e só o botão dela confirma.
+    teste.igual(teste.roda_tarefas(), 1)
+    local carta = teste.emails()[1]
+    teste.igual(carta.para, "ana@exemplo.com")
+    r = n:abre(carta.links[1])
+    teste.igual(contas.Usuario.onde(email_confirmado).contar(), 0)
+    r = n:envia("/confirmar", {["passe"] = teste.campo(r.corpo, "passe")})
+    teste.igual(r.destino, "/conta")
+    teste.igual(contas.Usuario.onde(email_confirmado).contar(), 1)
+end
+
+function teste_cadastro_recusado()
+    ana()
+    local n = teste.navegador()
+    local r = n:envia("/cadastrar", cadastro())
+    teste.igual(r.erros["email"], "já existe uma conta com este e-mail")
+
+    local curta = cadastro()
+    curta["senha"] = "curta"
+    r = n:envia("/cadastrar", curta)
+    teste.igual(r.status, 422)
+
+    local comum = cadastro()
+    comum["senha"] = "123456789012"
+    r = n:envia("/cadastrar", comum)
+    teste.contem(r.erros["senha"], "muito usada")
+    teste.igual(contas.Usuario.contar(), 1)
+end
+
+function teste_entrar_volta_para_a_pagina_pedida()
+    ana()
+    local n = teste.navegador()
+    -- Sem login, a página manda para /entrar, que guarda a volta.
+    local r = n:abre("/conta")
+    teste.igual(r.status, 303)
+    teste.igual(r.destino, "/entrar?volta=%2Fconta")
+    r = n:abre("/entrar?volta=%2Fconta")
+    local campos = entrada("uma frase bem comprida")
+    campos["volta"] = teste.campo(r.corpo, "volta")
+    r = n:envia("/entrar", campos)
+    teste.igual(r.destino, "/conta")
+    teste.igual(n:abre("/conta").status, 200)
+
+    n:envia("/sair", {})
+    teste.igual(n:abre("/conta").status, 303)
+end
+
+-- A mesma mensagem com e sem conta: ninguém descobre quem tem uma. Depois
+-- de 5 tentativas, nem a senha certa entra.
+function teste_senha_errada_e_o_limite()
+    local n = teste.navegador()
+    local r = n:envia("/entrar", entrada("uma senha qualquer"))
+    teste.igual(r.erros["senha"], "e-mail ou senha incorretos")
+    ana()
+    for i = 2, 5 do
+        r = n:envia("/entrar", entrada("uma senha qualquer"))
+        teste.igual(r.erros["senha"], "e-mail ou senha incorretos")
+    end
+    r = n:envia("/entrar", entrada("uma frase bem comprida"))
+    teste.contem(r.erros["email"], "muitas tentativas")
+end
+
+function teste_trocar_a_senha_tira_os_outros_aparelhos()
+    local u = ana()
+    local este = teste.navegador()
+    local outro = teste.navegador()
+    este:entra(u.id, u.versao_da_sessao)
+    outro:entra(u.id, u.versao_da_sessao)
+    teste.igual(outro:abre("/conta").status, 200)
+
+    local r = este:envia("/conta/senha", {["atual"] = "não é esta", ["nova"] = "outra frase comprida"})
+    teste.igual(r.erros["atual"], "a senha atual não confere")
+    r = este:envia("/conta/senha", {["atual"] = "uma frase bem comprida", ["nova"] = "outra frase comprida"})
+    teste.igual(r.destino, "/conta")
+    teste.igual(este:abre("/conta").status, 200)
+    teste.igual(outro:abre("/conta").status, 303)
+
+    teste.igual(teste.roda_tarefas(), 1)
+    teste.igual(teste.emails()[1].assunto, "A sua senha foi trocada")
+end
+
+function teste_esqueci_a_senha()
+    ana()
+    local n = teste.navegador()
+    -- A resposta é a mesma para quem não tem conta, que não recebe nada.
+    local de_ninguem = n:envia("/esqueci", {["email"] = "ninguem@exemplo.com"})
+    local da_ana = n:envia("/esqueci", {["email"] = "ana@exemplo.com"})
+    teste.igual(da_ana.status, de_ninguem.status)
+    teste.igual(da_ana.destino, de_ninguem.destino)
+    teste.igual(teste.roda_tarefas(), 2)
+    local cartas = teste.emails()
+    teste.igual(#cartas, 1)
+
+    -- O link vale uma vez só.
+    local r = n:abre(cartas[1].links[1])
+    local nova = {["passe"] = teste.campo(r.corpo, "passe"), ["nova"] = "outra frase comprida"}
+    teste.igual(n:envia("/redefinir", nova).destino, "/entrar")
+    teste.contem(n:envia("/redefinir", nova).erros["nova"], "venceu ou já foi usado")
+    teste.igual(n:envia("/entrar", entrada("outra frase comprida")).status, 303)
+end
+
+function teste_so_quem_tem_a_permissao()
+    local u = ana()
+    teste.confere(not contas.pode(u, contas.AdministrarContas))
+    contas.concede(u, "administradores", contas.AdministrarContas)
+    teste.confere(contas.pode(u, contas.AdministrarContas))
+end

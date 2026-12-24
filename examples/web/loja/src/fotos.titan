@@ -1,0 +1,58 @@
+-- A foto de um produto (T186): o envio, só para quem administra, e o
+-- arquivo servido por uma rota. O banco guarda a chave; os bytes ficam no
+-- armazenamento (`TITAN_ARQUIVOS`: uma pasta do servidor ou um S3).
+import web
+import sessao
+import arquivos
+import catalogo
+import ui
+
+-- O tipo é o dos bytes, e não o nome: um HTML chamado `foto.png` não passa.
+-- O navegador confere antes de enviar, e o servidor de novo.
+record NovaFoto
+    foto: web.Arquivo  tamanho_maximo "5 MB", tipos "image/png", "image/jpeg", "image/webp"
+end
+
+componente TrocarFoto
+    prop produto: catalogo.Produto
+    visao "trocar_foto.html"
+    estilo "avaliar.css"
+end
+
+function trocar(id: integer): TrocarFoto?
+    local p? = catalogo.busca(id)
+    if p ~= nil then
+        return {produto = p}
+    end
+    return nil
+end
+
+-- Se algo falhar no meio, o arquivo novo some e o antigo fica: o
+-- armazenamento acompanha a transação do banco.
+function troca(id: integer, n: NovaFoto): web.Resposta
+    local p? = catalogo.busca(id)
+    if p == nil then
+        return web.status(404)
+    end
+    if p ~= nil then
+        local antiga? = p.foto
+        p.foto = arquivos.guarda(n.foto, "produtos")
+        p:salvar()
+        if antiga ~= nil then
+            arquivos.apaga(antiga)
+        end
+        sessao.avisa("Foto trocada.")
+    end
+    return web.redireciona(rota("detalhe", id))
+end
+
+function mostra(id: integer): web.Resposta
+    local p? = catalogo.busca(id)
+    if p ~= nil then
+        local chave? = p.foto
+        if chave ~= nil then
+            return arquivos.serve(chave, p.nome)
+        end
+    end
+    return web.status(404)
+end

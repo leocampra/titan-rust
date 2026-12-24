@@ -1,0 +1,22 @@
+<contas.Moldura titulo="Novo gasto">
+<section class="recurso">
+  <p><a href={rota("gastos.lista")}>Gastos</a></p>
+  <h1>Novo gasto</h1>
+  <form acao={rota("gastos.cria")}>
+    <label for="lugar">Lugar</label>
+    <input id="lugar" name="lugar" placeholder="Padaria da esquina" autocomplete="off" list="lugares">
+    <datalist id="lugares">{#para nome em lugares}<option value={nome}></option>{/para}</datalist>
+    <label for="valor">Valor (R$)</label>
+    <input id="valor" name="valor">
+    <label for="dia">Dia</label>
+    <input id="dia" name="dia" value={hoje}>
+    <label for="descricao">O que foi (opcional)</label>
+    <input id="descricao" name="descricao">
+    <label for="categoria_id">Categoria</label>
+    <select id="categoria_id" name="categoria_id"><option value="">Escolher por mim</option>{#para o em opcoes_de_categoria}<option value={o.id} selected={o.escolhida}>{o.texto}</option>{/para}</select>
+    <label for="recibo">Recibo (opcional): foto ou PDF, até 5 MB</label>
+    <input id="recibo" name="recibo" type="file">
+    <button>Gravar</button>
+  </form>
+</section>
+</contas.Moldura>

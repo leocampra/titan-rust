@@ -12,8 +12,9 @@
 /// Aborta a execução com uma mensagem em português, sem `panic!` cru — a
 /// única forma de erro fatal em tempo de execução do Titan.
 fn abortar(msg: &str) -> ! {
-    eprintln!("{msg}");
-    std::process::exit(1);
+    // O `titan-runtime` decide: encerrar o processo ou, no servidor, falhar
+    // só a requisição (T127).
+    titan_runtime::abortar(msg)
 }
 
 /// Lê o conteúdo de `caminho` como string, devolvendo o erro em português em

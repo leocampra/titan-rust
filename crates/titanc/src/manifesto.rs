@@ -45,6 +45,11 @@ use crate::capabilities;
 const SECAO_PACOTE: &str = "pacote";
 /// Nome da seção opcional com o mapa nome → caminho dos módulos.
 const SECAO_MODULOS: &str = "modulos";
+/// Nome da seção opcional do Titan Web (T150: `bancos`; T154: `sementes`).
+const SECAO_WEB: &str = "web";
+/// Os bancos que o `titan-db` sabe usar, como o `[web] bancos` os escreve.
+pub const BANCOS: &[&str] = &["sqlite", "postgres", "mysql"];
+
 /// Nome do arquivo de manifesto procurado quando se aponta um diretório.
 pub const NOME_ARQUIVO: &str = "titan.toml";
 
@@ -73,6 +78,28 @@ pub struct Manifesto {
     /// ordem em que o `BTreeMap` do `toml` os entrega, para que erro e
     /// emissão sejam reprodutíveis.
     pub modulos: Vec<Modulo>,
+    /// `[web] bancos` (T150): os drivers que o `titan-db` leva no build.
+    /// Vazio quando não foi escrito: vale o SQLite.
+    pub bancos: Vec<String>,
+    /// `[web] sementes` (T154): o nome do módulo com a `function semear()`.
+    /// O arquivo é um módulo do projeto: o de `[modulos]` com o mesmo
+    /// caminho, ou um a mais, chamado `sementes`.
+    pub sementes: Option<String>,
+    /// `[web] limite_de_envio` (T175): o maior corpo das rotas que recebem
+    /// arquivo, em bytes; sem ele, 20 MB.
+    pub limite_de_envio: Option<u64>,
+    /// `[web.oidc.NOME]` (T185): os provedores com que se entra.
+    pub oidc: Vec<ProvedorOidc>,
+}
+
+/// Um `[web.oidc.NOME]`. O que muda de um ambiente para outro pode vir do
+/// ambiente (`TITAN_OIDC_NOME_EMISSOR`), e o segredo só dele.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvedorOidc {
+    pub nome: String,
+    pub emissor: Option<String>,
+    pub cliente: Option<String>,
+    pub escopos: String,
 }
 
 impl Manifesto {
@@ -145,6 +172,62 @@ pub fn carregar(caminho: &Path) -> Result<Manifesto, ManifestoError> {
     })?;
 
     analisar(&fonte, &arquivo)
+}
+
+/// As seções `[web.oidc.NOME]` (T185), em ordem alfabética.
+fn provedores_oidc(valor: &toml::de::DeValue<'_>) -> Result<Vec<ProvedorOidc>, String> {
+    const COMO: &str = "cada provedor é uma seção, como [web.oidc.empresa], com `emissor` e `cliente`";
+    let secoes = valor.as_table().ok_or_else(|| format!("'oidc' em [{SECAO_WEB}]: {COMO}."))?;
+    let mut provedores = Vec::new();
+    for (nome, valor) in secoes.iter() {
+        let nome = nome.get_ref().as_ref();
+        let valido = nome.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+            && nome.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        let campos = valor.get_ref().as_table().ok_or_else(|| format!("'oidc' em [{SECAO_WEB}]: {COMO}."))?;
+        if !valido {
+            return Err(format!(
+                "o provedor '{nome}' de [web.oidc.{nome}] tem letras minúsculas, números e '_', começando por \
+                 uma letra: o nome dele vira o das variáveis de ambiente, como TITAN_OIDC_EMPRESA_SEGREDO."
+            ));
+        }
+        let mut p = ProvedorOidc {
+            nome: nome.to_string(),
+            emissor: None,
+            cliente: None,
+            escopos: "openid email profile".to_string(),
+        };
+        for (campo, valor) in campos.iter() {
+            let campo = campo.get_ref().as_ref();
+            if matches!(campo, "segredo" | "client_secret") {
+                return Err(format!(
+                    "o segredo do provedor '{nome}' não fica no titan.toml, que vai para o repositório: ponha-o \
+                     na variável de ambiente TITAN_OIDC_{}_SEGREDO.",
+                    nome.to_ascii_uppercase()
+                ));
+            }
+            let texto = valor.get_ref().as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+            let texto = texto.ok_or_else(|| format!("o '{campo}' de [web.oidc.{nome}] precisa ser um texto."))?;
+            match campo {
+                "emissor" => p.emissor = Some(texto),
+                "cliente" => p.cliente = Some(texto),
+                "escopos" if texto.split(' ').any(|e| e == "openid") => p.escopos = texto,
+                "escopos" => {
+                    return Err(format!(
+                        "os 'escopos' de [web.oidc.{nome}] são um texto com espaços, e 'openid' é um deles, como \
+                         \"openid email profile\"."
+                    ));
+                }
+                outro => {
+                    return Err(format!(
+                        "[web.oidc.{nome}] não tem o campo '{outro}': os campos são 'emissor', 'cliente' e 'escopos'."
+                    ));
+                }
+            }
+        }
+        provedores.push(p);
+    }
+    provedores.sort_by(|a, b| a.nome.cmp(&b.nome));
+    Ok(provedores)
 }
 
 /// Analisa um manifesto já lido. `arquivo` serve para as mensagens de erro e
@@ -233,10 +316,109 @@ pub fn analisar(fonte: &str, arquivo: &Path) -> Result<Manifesto, ManifestoError
                     capabilities::available_module_names().join(", ")
                 )));
             }
+            // O módulo principal entra no programa com o nome do pacote
+            // (`grafo.rs`): um módulo com o mesmo nome seria outro `mod`
+            // igual no Rust, e o erro sairia num lugar que não é o dele.
+            if nome_modulo == nome {
+                return Err(erro(format!(
+                    "o módulo '{nome_modulo}' tem o nome do pacote, que já é o nome do \
+                     módulo principal; renomeie um dos dois."
+                )));
+            }
+            // O servidor gerado de um programa com `rotas` (T130).
+            if nome_modulo == "titan_servidor" {
+                return Err(erro(
+                    "'titan_servidor' é o nome do servidor gerado pelo compilador e não pode \
+                     nomear um módulo de usuário; escolha outro nome."
+                        .to_string(),
+                ));
+            }
             modulos.push(Modulo {
                 nome: nome_modulo.to_string(),
                 caminho: diretorio.join(caminho),
             });
+        }
+    }
+
+    let mut bancos: Vec<String> = Vec::new();
+    let mut sementes = None;
+    let mut limite_de_envio = None;
+    let mut oidc = Vec::new();
+    if let Some(secao) = documento.get(SECAO_WEB) {
+        let tabela = secao.get_ref().as_table().ok_or_else(|| {
+            erro(format!(
+                "[{SECAO_WEB}] precisa ser uma seção, não {}.",
+                tipo_em_portugues(secao.get_ref())
+            ))
+        })?;
+        if let Some(valor) = tabela.get("bancos") {
+            let lista = valor.get_ref().as_array().ok_or_else(|| {
+                erro(format!(
+                    "'bancos' em [{SECAO_WEB}] é uma lista, como `bancos = [\"sqlite\", \"postgres\"]`, não {}.",
+                    tipo_em_portugues(valor.get_ref())
+                ))
+            })?;
+            for item in lista.iter() {
+                let banco = item.get_ref().as_str().filter(|b| BANCOS.contains(b)).ok_or_else(|| {
+                    erro(format!(
+                        "cada banco em [{SECAO_WEB}] bancos é um destes textos: {}.",
+                        BANCOS.join(", ")
+                    ))
+                })?;
+                if bancos.iter().any(|b| b == banco) {
+                    return Err(erro(format!(
+                        "o banco '{banco}' aparece duas vezes em [{SECAO_WEB}] bancos."
+                    )));
+                }
+                bancos.push(banco.to_string());
+            }
+            if bancos.is_empty() {
+                return Err(erro(format!(
+                    "[{SECAO_WEB}] bancos está vazia: diga ao menos um ({}).",
+                    BANCOS.join(", ")
+                )));
+            }
+        }
+        if let Some(valor) = tabela.get("limite_de_envio") {
+            let bytes = valor.get_ref().as_str().and_then(crate::regras::bytes_do_tamanho).ok_or_else(|| {
+                erro(format!(
+                    "'limite_de_envio' em [{SECAO_WEB}] é um inteiro com a unidade (B, KB, MB ou GB), entre \
+                     aspas, como `limite_de_envio = \"50 MB\"`."
+                ))
+            })?;
+            limite_de_envio = Some(bytes);
+        }
+        if let Some(valor) = tabela.get("oidc") {
+            oidc = provedores_oidc(valor.get_ref()).map_err(erro)?;
+        }
+        if let Some(valor) = tabela.get("sementes") {
+            let relativo = valor.get_ref().as_str().ok_or_else(|| {
+                erro(format!(
+                    "'sementes' em [{SECAO_WEB}] é o caminho do arquivo, como `sementes = \"src/sementes.titan\"`, não {}.",
+                    tipo_em_portugues(valor.get_ref())
+                ))
+            })?;
+            let caminho = diretorio.join(relativo);
+            if caminho == diretorio.join(&principal) {
+                return Err(erro(format!(
+                    "[{SECAO_WEB}] sementes é o arquivo principal: as sementes ficam num módulo à parte."
+                )));
+            }
+            match modulos.iter().find(|m| m.caminho == caminho) {
+                Some(m) => sementes = Some(m.nome.clone()),
+                None if modulos.iter().any(|m| m.nome == "sementes") => {
+                    return Err(erro(format!(
+                        "o módulo 'sementes' de [{SECAO_MODULOS}] não é o arquivo de [{SECAO_WEB}] sementes \
+                         ('{relativo}'): declare as sementes com o mesmo caminho, ou mude o nome do módulo."
+                    )));
+                }
+                None => {
+                    // Na ordem alfabética, como os de `[modulos]`.
+                    let i = modulos.partition_point(|m| m.nome.as_str() < "sementes");
+                    modulos.insert(i, Modulo { nome: "sementes".to_string(), caminho });
+                    sementes = Some("sementes".to_string());
+                }
+            }
         }
     }
 
@@ -245,6 +427,10 @@ pub fn analisar(fonte: &str, arquivo: &Path) -> Result<Manifesto, ManifestoError
         nome,
         principal: diretorio.join(&principal),
         modulos,
+        bancos,
+        sementes,
+        limite_de_envio,
+        oidc,
     };
 
     // A existência dos arquivos é conferida **depois** de o manifesto estar
@@ -622,6 +808,120 @@ principal = "src/main.titan"
     }
 
     #[test]
+    fn t150_web_bancos_le_a_lista_e_recusa_o_que_nao_e_banco() {
+        let dir = cenario("bancos", &["src/main.titan"]);
+        let base = "[pacote]\nnome = \"p\"\nprincipal = \"src/main.titan\"\n";
+        assert!(analisar_em(&dir, base).expect("sem [web]").bancos.is_empty());
+        let m = analisar_em(&dir, &format!("{base}\n[web]\nbancos = [\"postgres\", \"sqlite\"]\n"))
+            .expect("bancos válidos");
+        assert_eq!(m.bancos, ["postgres", "sqlite"]);
+        let casos = [
+            ("[web]\nbancos = \"sqlite\"\n", "'bancos' em [web] é uma lista, como `bancos = [\"sqlite\", \"postgres\"]`, não um texto."),
+            ("[web]\nbancos = [\"oracle\"]\n", "cada banco em [web] bancos é um destes textos: sqlite, postgres, mysql."),
+            ("[web]\nbancos = [1]\n", "cada banco em [web] bancos é um destes textos: sqlite, postgres, mysql."),
+            ("[web]\nbancos = [\"mysql\", \"mysql\"]\n", "o banco 'mysql' aparece duas vezes em [web] bancos."),
+            ("[web]\nbancos = []\n", "[web] bancos está vazia: diga ao menos um (sqlite, postgres, mysql)."),
+        ];
+        for (resto, esperado) in casos {
+            let erro = analisar_em(&dir, &format!("{base}{resto}")).expect_err(resto);
+            assert_eq!(erro.message, esperado, "{resto}");
+        }
+        // Na raiz do arquivo, e não dentro de [pacote].
+        let erro = analisar_em(&dir, &format!("web = 1\n{base}")).expect_err("web = 1");
+        assert_eq!(erro.message, "[web] precisa ser uma seção, não um inteiro.");
+    }
+
+    #[test]
+    fn t185_web_oidc() {
+        let dir = cenario("oidc", &["src/main.titan"]);
+        let com = |s: &str| analisar_em(&dir, &format!("[pacote]\nnome = \"p\"\nprincipal = \"src/main.titan\"\n{s}"));
+        assert_eq!(com("").expect("sem").oidc, []);
+        let m = com(
+            "[web.oidc.google]\nemissor = \"https://accounts.google.com\"\ncliente = \"id\"\nescopos = \"openid email\"\n[web.oidc.empresa]\n",
+        )
+        .expect("dois");
+        let p = |nome: &str, emissor: Option<&str>, cliente: Option<&str>, escopos: &str| ProvedorOidc {
+            nome: nome.into(),
+            emissor: emissor.map(str::to_string),
+            cliente: cliente.map(str::to_string),
+            escopos: escopos.into(),
+        };
+        assert_eq!(
+            m.oidc,
+            [
+                p("empresa", None, None, "openid email profile"),
+                p("google", Some("https://accounts.google.com"), Some("id"), "openid email"),
+            ]
+        );
+        for (errado, trecho) in [
+            ("[web]\noidc = 3\n", "cada provedor é uma seção"),
+            ("[web.oidc]\nemissor = \"x\"\n", "cada provedor é uma seção"),
+            ("[web.oidc.Empresa]\n", "tem letras minúsculas"),
+            ("[web.oidc.a]\nsegredo = \"x\"\n", "variável de ambiente TITAN_OIDC_A_SEGREDO"),
+            ("[web.oidc.a]\nemissor = 1\n", "o 'emissor' de [web.oidc.a] precisa ser um texto"),
+            ("[web.oidc.a]\nescopos = \"email\"\n", "'openid' é um deles"),
+            ("[web.oidc.a]\nissuer = \"x\"\n", "não tem o campo 'issuer'"),
+        ] {
+            let erro = com(errado).expect_err(errado).message;
+            assert!(erro.contains(trecho), "{errado}: {erro}");
+        }
+    }
+
+    #[test]
+    fn t175_web_limite_de_envio() {
+        let dir = cenario("limite_de_envio", &["src/main.titan"]);
+        let base = "[pacote]\nnome = \"app\"\nprincipal = \"src/main.titan\"\n";
+        assert_eq!(analisar_em(&dir, base).expect("sem [web]").limite_de_envio, None);
+        let m = analisar_em(&dir, &format!("{base}\n[web]\nlimite_de_envio = \"50 MB\"\n")).expect("50 MB");
+        assert_eq!(m.limite_de_envio, Some(50 * 1024 * 1024));
+        for errado in ["50", "\"50\"", "\"muito\"", "\"0 MB\""] {
+            let erro = analisar_em(&dir, &format!("{base}\n[web]\nlimite_de_envio = {errado}\n")).expect_err(errado);
+            assert_eq!(
+                erro.message,
+                "'limite_de_envio' em [web] é um inteiro com a unidade (B, KB, MB ou GB), entre aspas, como \
+                 `limite_de_envio = \"50 MB\"`."
+            );
+        }
+    }
+
+    #[test]
+    fn t154_web_sementes_e_um_modulo_do_projeto() {
+        let dir = cenario("sementes", &["src/main.titan", "src/dados.titan", "src/sementes.titan", "src/semeia.titan"]);
+        let base = "[pacote]\nnome = \"p\"\nprincipal = \"src/main.titan\"\n\n[modulos]\ndados = \"src/dados.titan\"\n";
+        assert_eq!(analisar_em(&dir, base).expect("sem [web]").sementes, None);
+        // Fora de [modulos]: entra como `sementes`, na ordem dos nomes.
+        let m = analisar_em(&dir, &format!("{base}\n[web]\nsementes = \"src/sementes.titan\"\n")).expect("sementes");
+        assert_eq!(m.sementes.as_deref(), Some("sementes"));
+        let nomes: Vec<&str> = m.modulos.iter().map(|m| m.nome.as_str()).collect();
+        assert_eq!(nomes, ["dados", "sementes"]);
+        assert_eq!(m.modulo("sementes").unwrap().caminho, dir.join("src/sementes.titan"));
+        // Em [modulos]: fica com aquele nome.
+        let m = analisar_em(
+            &dir,
+            &format!("{base}semeia = \"src/semeia.titan\"\n\n[web]\nsementes = \"src/semeia.titan\"\n"),
+        )
+        .expect("sementes declaradas");
+        assert_eq!(m.sementes.as_deref(), Some("semeia"));
+        assert_eq!(m.modulos.len(), 2);
+        let casos = [
+            ("\n[web]\nsementes = 1\n", "'sementes' em [web] é o caminho do arquivo, como `sementes = \"src/sementes.titan\"`, não um inteiro."),
+            ("\n[web]\nsementes = \"src/main.titan\"\n", "[web] sementes é o arquivo principal: as sementes ficam num módulo à parte."),
+            (
+                "sementes = \"src/semeia.titan\"\n\n[web]\nsementes = \"src/sementes.titan\"\n",
+                "o módulo 'sementes' de [modulos] não é o arquivo de [web] sementes ('src/sementes.titan'): declare \
+                 as sementes com o mesmo caminho, ou mude o nome do módulo.",
+            ),
+        ];
+        for (resto, esperado) in casos {
+            let erro = analisar_em(&dir, &format!("{base}{resto}")).expect_err(resto);
+            assert_eq!(erro.message, esperado, "{resto}");
+        }
+        // O arquivo que não existe é o erro de sempre, com o nome do módulo.
+        let erro = analisar_em(&dir, &format!("{base}\n[web]\nsementes = \"src/falta.titan\"\n")).expect_err("falta");
+        assert!(erro.message.contains("o módulo 'sementes'"), "{}", erro.message);
+    }
+
+    #[test]
     fn nome_de_modulo_colidindo_com_capability_da_erro_claro() {
         let dir = cenario("colisao", &["src/main.titan", "src/texto.titan"]);
         let erro = analisar_em(
@@ -633,8 +933,29 @@ principal = "src/main.titan"
         assert_eq!(
             erro.message,
             "'texto' é o nome de uma capability do compilador e não pode nomear \
-             um módulo de usuário; escolha outro nome (capabilities: data, texto, io)."
+             um módulo de usuário; escolha outro nome (capabilities: data, texto, io, tempo, decimal, json, web, sessao, senha, token, limite, arquivos, email, cache, idioma, formata, oidc)."
         );
+    }
+
+    #[test]
+    fn t130_modulo_com_o_nome_do_pacote_ou_do_servidor_da_erro_claro() {
+        let dir = cenario("colisao-pacote", &["src/main.titan", "src/tarefas.titan"]);
+        let erro = analisar_em(
+            &dir,
+            "[pacote]\nnome = \"tarefas\"\nprincipal = \"src/main.titan\"\n\n[modulos]\ntarefas = \"src/tarefas.titan\"\n",
+        )
+        .expect_err("colide com o pacote");
+        assert_eq!(
+            erro.message,
+            "o módulo 'tarefas' tem o nome do pacote, que já é o nome do módulo principal; \
+             renomeie um dos dois."
+        );
+        let erro = analisar_em(
+            &dir,
+            "[pacote]\nnome = \"app\"\nprincipal = \"src/main.titan\"\n\n[modulos]\ntitan_servidor = \"src/tarefas.titan\"\n",
+        )
+        .expect_err("colide com o servidor");
+        assert!(erro.message.contains("'titan_servidor' é o nome do servidor gerado"), "{}", erro.message);
     }
 
     #[test]

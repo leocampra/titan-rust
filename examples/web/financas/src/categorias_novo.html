@@ -1,0 +1,14 @@
+<contas.Moldura titulo="Nova categoria">
+<section class="recurso">
+  <p><a href={rota("categorias.lista")}>Categorias</a></p>
+  <h1>Nova categoria</h1>
+  <form acao={rota("categorias.cria")}>
+    <label for="nome">Nome</label>
+    <input id="nome" name="nome">
+    <label for="palavras">Palavras que trazem um gasto para cá (opcional)</label>
+    <input id="palavras" name="palavras">
+    <p class="dica">Separadas por vírgula: "farmácia, drogaria". Maiúsculas e acentos não contam.</p>
+    <button>Gravar</button>
+  </form>
+</section>
+</contas.Moldura>

@@ -1,0 +1,17 @@
+[package]
+name = "titan-tempo"
+description = "Capability `tempo` da linguagem Titan: a primeira com efeitos (assíncrono e falível)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+titan-runtime = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["time"] }
+# T147: o fuso pelo nome IANA, com o tzdb do sistema e o embutido como
+# reserva (a imagem mínima de um contêiner não tem /usr/share/zoneinfo).
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+
+[dev-dependencies]
+titan-runtime = { workspace = true, features = ["assincrono"] }

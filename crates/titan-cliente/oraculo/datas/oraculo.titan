@@ -1,0 +1,111 @@
+-- T147: o oráculo de `data` e `data_hora`. Datas pseudoaleatórias (Park-
+-- Miller) de toda a faixa, inclusive antes de 1970 e em anos bissextos,
+-- passam pelo calendário, pelo texto, pelo JSON e pelos fusos no binário
+-- Rust e no Node; a saída tem de ser idêntica.
+import tempo
+import json
+
+record Registro
+    dia: data
+    quando: data_hora
+    talvez: data?
+end
+
+local semente = 7
+
+function proximo(n: integer): integer
+    semente = (semente * 48271) % 2147483647
+    return semente % n
+end
+
+function dois(n: integer): string
+    if n < 10 then
+        return "0" .. n
+    end
+    return "" .. n
+end
+
+function quatro(n: integer): string
+    local s = "" .. n
+    while #s < 4 do
+        s = "0" .. s
+    end
+    return s
+end
+
+function sim(b: boolean): string
+    if b then
+        return "s"
+    end
+    return "n"
+end
+
+local FUSOS: {string} = {"America/Sao_Paulo", "America/New_York", "Europe/Lisbon", "Asia/Kolkata",
+    "Australia/Lord_Howe", "UTC", "Pacific/Chatham", "America/Manaus"}
+
+function main(args: {string}): integer
+    local primeiro = tempo.data(1, 1, 1)
+    local zero: data_hora = "0001-01-01T00:00:00Z"
+    local epoca: data_hora = "1970-01-01T00:00:00Z"
+    for i = 1, 2000 do
+        -- O calendário, em toda a faixa.
+        local d = tempo.soma_dias(primeiro, proximo(3652059))
+        local e = tempo.soma_dias(primeiro, proximo(3652059))
+        local linha = d .. " " .. tempo.ano(d) .. "/" .. tempo.mes(d) .. "/" .. tempo.dia(d)
+        linha = linha .. " " .. tempo.dia_da_semana(d) .. " " .. tempo.inicio_do_mes(d) .. " " .. tempo.formata(d, "dd/mm/aaaa")
+        linha = linha .. " | " .. tempo.dias_entre(d, e) .. " " .. sim(d < e) .. sim(d == e) .. sim(d >= e)
+        local k = proximo(50) - 25
+        if tempo.ano(d) > 5 and tempo.ano(d) < 9995 then
+            linha = linha .. " | " .. tempo.soma_meses(d, k) .. " " .. tempo.soma_dias(d, k * 31)
+        end
+        -- O instante, em toda a faixa.
+        local t = tempo.soma_segundos(zero, tempo.dias_entre(primeiro, d) * 86400 + proximo(86400))
+        linha = linha .. " | " .. t .. " " .. tempo.segundos_entre(epoca, t)
+        -- O fuso, de 1970 a 2037 (antes disso cada tzdb guarda o horário
+        -- local médio do seu jeito).
+        local recente = tempo.soma_segundos(epoca, proximo(2134000000))
+        local fuso = FUSOS[1 + proximo(#FUSOS)]
+        linha = linha .. " | " .. fuso .. " " .. tempo.data_local(recente, fuso) .. " " .. tempo.formata_local(recente, fuso, "dd/mm/aaaa hh:mi:ss")
+        -- O JSON, de ida e volta.
+        local r: Registro = {dia = d, quando = t, talvez = nil}
+        if proximo(2) == 0 then
+            r.talvez = e
+        end
+        local texto = json.codifica(r)
+        local volta = json.decodifica(texto) as Registro
+        linha = linha .. " | " .. texto .. sim(json.codifica(volta) == texto)
+        -- O texto: datas válidas e inválidas, com fração e deslocamento.
+        local s = quatro(proximo(10000)) .. "-" .. dois(proximo(14)) .. "-" .. dois(proximo(33))
+        local lida? = tempo.data_de_texto(s)
+        if lida ~= nil then
+            linha = linha .. " | " .. lida
+        else
+            linha = linha .. " | ?" .. s
+        end
+        local h = s .. "T" .. dois(proximo(25)) .. ":" .. dois(proximo(61)) .. ":" .. dois(proximo(61))
+        local fim = proximo(5)
+        if fim == 0 then
+            h = h .. "Z"
+        elseif fim == 1 then
+            h = h .. "." .. proximo(1000000) .. "Z"
+        elseif fim == 2 then
+            h = h .. "-0" .. proximo(10) .. ":" .. dois(proximo(60))
+        elseif fim == 3 then
+            h = h .. "+" .. dois(proximo(24)) .. ":30"
+        end
+        local instante? = tempo.data_hora_de_texto(h)
+        if instante ~= nil then
+            linha = linha .. " " .. instante
+        else
+            linha = linha .. " ?" .. h
+        end
+        print(linha)
+    end
+    -- Os casos de sempre: bissextos, a virada de 1970 e os extremos.
+    local fev: data = "2024-01-31"
+    print(tempo.soma_meses(fev, 1) .. " " .. tempo.soma_meses(fev, 13) .. " " .. tempo.soma_meses("2000-03-31", -1) .. " " .. tempo.soma_meses("1900-03-31", -1))
+    local virada: data_hora = "1969-12-31T23:59:59.999Z"
+    print(virada .. " " .. tempo.soma_segundos(virada, 1) .. " " .. tempo.data_local(virada, "UTC") .. " " .. tempo.dia_da_semana("1969-12-31"))
+    print(tempo.formata("9999-12-31", "aaaa.mm.dd") .. " " .. tempo.dias_entre("0001-01-01", "9999-12-31") .. " " .. tempo.formata_local("2026-03-08T07:00:00Z", "America/New_York", "hh:mi") .. " " .. tempo.formata_local("2026-03-08T06:59:59Z", "America/New_York", "hh:mi"))
+    return 0
+end

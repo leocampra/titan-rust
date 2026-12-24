@@ -1,0 +1,26 @@
+-- A ilha da loja: o botão de comprar guarda a quantidade no navegador. O
+-- resto da página é HTML do servidor; só este componente monta no navegador,
+-- e só quando aparece na tela (`carregar="visivel"` em `produto.html`).
+componente Comprar
+    prop produto: integer
+    estado quantidade: integer = 0
+    estado presente: boolean = false
+    estado bilhete: string = ""
+    function adiciona()
+        quantidade = quantidade + 1
+    end
+    function remove()
+        if quantidade > 0 then
+            quantidade = quantidade - 1
+        end
+    end
+    -- T165: a caixa marcada e o texto digitado chegam pelo evento.
+    function embrulha(marcada: boolean)
+        presente = marcada
+    end
+    function escreve(valor: string)
+        bilhete = valor
+    end
+    visao "comprar.html"
+    estilo "comprar.css"
+end

@@ -1,0 +1,18 @@
+# Migração 0002_avaliacoes, gerada por `titan migracao criar`.
+# `aplicar` roda as operações de cima para baixo; `reverter` desfaz de
+# baixo para cima, pela inversa de cada uma.
+
+[[operacao]]
+criar_tabela = "avaliacao"
+colunas = [
+    { nome = "id", tipo = "id" },
+    { nome = "produto", tipo = "inteiro" },
+    { nome = "nome", tipo = "texto", maximo = 40 },
+    { nome = "nota", tipo = "inteiro" },
+    { nome = "comentario", tipo = "texto", maximo = 500 },
+]
+
+[[operacao]]
+criar_indice = "ix_avaliacao_produto"
+tabela = "avaliacao"
+colunas = ["produto"]

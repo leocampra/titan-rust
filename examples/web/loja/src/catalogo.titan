@@ -1,0 +1,35 @@
+-- O catálogo, no banco (T156): o `modelo` é a tabela, as consultas leem dela
+-- e as sementes (`sementes.titan`) a enchem. Preços em centavos: um integer,
+-- que sai igual no servidor e no navegador.
+modelo Produto
+    nome: string       tamanho 1..80, unico
+    descricao: string  tamanho 0..300
+    categoria: string  tamanho 1..40, indice
+    centavos: integer  minimo 0
+    -- Onde a foto está no armazenamento (`fotos.titan`), se há uma.
+    foto: string?      tamanho 1..120
+end
+
+function todos(): {Produto}
+    return Produto.ordenar(id).todos()
+end
+
+function busca(i: integer): Produto?
+    return Produto.buscar(i)
+end
+
+-- Os da mesma categoria, sem o próprio.
+function relacionados(p: Produto): {Produto}
+    return Produto.onde(categoria == p.categoria and id ~= p.id).ordenar(id).todos()
+end
+
+-- `3290` → "R$ 32,90". Os componentes chamam esta função no servidor e no
+-- navegador: o mesmo código, o mesmo texto.
+function preco(centavos: integer): string
+    local resto = centavos % 100
+    local zero = ""
+    if resto < 10 then
+        zero = "0"
+    end
+    return "R$ " .. (centavos // 100) .. "," .. zero .. resto
+end

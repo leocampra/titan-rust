@@ -1,0 +1,27 @@
+[package]
+name = "titan-tarefas"
+description = "As tarefas em segundo plano e o agendador do Titan Web: a fila no banco, os trabalhadores e as repetições (Titan Web, Fatia 6)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Os mesmos bancos do `titan-db`, que o projeto gerado escolhe.
+default = ["sqlite"]
+sqlite = ["titan-db/sqlite"]
+postgres = ["titan-db/postgres"]
+mysql = ["titan-db/mysql"]
+
+[dependencies]
+titan-runtime = { workspace = true }
+titan-db = { path = "../titan-db", default-features = false }
+titan-json = { path = "../titan-json" }
+titan-web = { path = "../titan-web" }
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "time", "macros"] }
+serde_json = "=1.0.157"
+# O fuso do `todo_dia`, como no `titan-tempo`.
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

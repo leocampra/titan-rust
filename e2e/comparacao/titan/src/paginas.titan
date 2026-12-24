@@ -1,0 +1,12 @@
+import loja
+
+componente Moldura
+    prop titulo: string
+    visao "moldura.html"
+end
+
+componente Vitrine
+    prop categoria: string
+    prop produtos: {loja.Produto}
+    visao "vitrine.html"
+end

@@ -1,0 +1,25 @@
+-- A página de erro, a mesma para o 404, o 403 e o que der errado.
+import contas
+
+componente Erro
+    prop status: integer
+    prop titulo: string
+    prop mensagem: string
+    prop id: string
+    visao "erro.html"
+    estilo "contas.css"
+end
+
+function erro(status: integer, mensagem: string, id: string): Erro
+    local titulo = "Algo deu errado"
+    if status == 404 then
+        titulo = "Página não encontrada"
+    elseif status == 403 then
+        titulo = "Acesso negado"
+    elseif status == 413 then
+        titulo = "Arquivo grande demais"
+    elseif status >= 500 then
+        titulo = "Erro no servidor"
+    end
+    return {status = status, titulo = titulo, mensagem = mensagem, id = id}
+end
